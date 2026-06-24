@@ -135,6 +135,7 @@ export type RuntimeState = {
     profiles: Profile[];
     settings: Settings;
     traffic: TrafficSnapshot;
+    customNodeNames: string[];
     recentLogs: LogLine[];
     geodata: GeodataStatus;
 };
@@ -348,6 +349,7 @@ export const emptySnapshot: RuntimeState = {
     settings: emptySettings,
     traffic: {up: 0, down: 0},
     recentLogs: [],
+    customNodeNames: [],
     geodata: emptyGeodataStatus,
 };
 

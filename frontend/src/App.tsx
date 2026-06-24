@@ -720,6 +720,7 @@ function App() {
                         onAddNode={handleOpenNodeEditor}
                         onCreateChain={handleOpenChainEditor}
                         onRemoveNode={handleRemoveNode}
+                        customNodeNames={snapshot.customNodeNames}
                     />
                 )}
 

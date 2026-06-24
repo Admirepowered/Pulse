@@ -216,6 +216,7 @@ type RuntimeState struct {
 	Profiles               []Profile       `json:"profiles"`
 	Settings               Settings        `json:"settings"`
 	Traffic                TrafficSnapshot `json:"traffic"`
+	CustomNodeNames        []string         `json:"customNodeNames"`
 	RecentLogs             []LogLine       `json:"recentLogs"`
 	Geodata                GeodataStatus   `json:"geodata"`
 }
@@ -322,6 +323,11 @@ type RelayChainConfig struct {
 	Name  string `json:"name"`
 	Node1 string `json:"node1"`
 	Node2 string `json:"node2"`
+}
+
+type CustomNodeEntry struct {
+	Nodes       []ProxyNodeConfig  `json:"nodes"`
+	RelayChains []RelayChainConfig `json:"relayChains"`
 }
 
 const (
@@ -871,9 +877,11 @@ func (a *App) GetSnapshot() RuntimeState {
 	geodata := a.geodataStatus
 	a.mu.Unlock()
 
+	customNodeNames := a.activeCustomNodeNamesLocked()
 	traffic, apiOK := a.fetchTraffic()
 	serviceBuildNumber, serviceUpdateAvailable := startupServiceBuildStatus(dataDir, settings)
 	return RuntimeState{
+		CustomNodeNames:        customNodeNames,
 		Running:                running,
 		ApiReachable:           apiOK,
 		CoreFound:              a.coreAvailable(settings),
@@ -1487,6 +1495,37 @@ func (a *App) readProfileCustomRules(profile Profile) ([]CustomRule, error) {
 	return []CustomRule{}, nil
 }
 
+func (a *App) customNodesPath(profileID string) string {
+	return filepath.Join(a.dataDir, "custom-nodes", sanitizeFilename(profileID)+".json")
+}
+
+func (a *App) readCustomNodes(profileID string) (CustomNodeEntry, error) {
+	data, err := os.ReadFile(a.customNodesPath(profileID))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return CustomNodeEntry{}, nil
+		}
+		return CustomNodeEntry{}, err
+	}
+	var entry CustomNodeEntry
+	if err := json.Unmarshal(data, &entry); err != nil {
+		return CustomNodeEntry{}, err
+	}
+	return entry, nil
+}
+
+func (a *App) writeCustomNodes(profileID string, entry CustomNodeEntry) error {
+	dir := filepath.Dir(a.customNodesPath(profileID))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(entry, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(a.customNodesPath(profileID), data, 0o644)
+}
+
 func (a *App) writeProfileCustomRules(profileID string, rules []CustomRule) error {
 	dir := filepath.Dir(a.customRulesPath(profileID))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -1918,62 +1957,33 @@ func (a *App) AddProxyNode(profileID string, node ProxyNodeConfig) error {
 		return errors.New("proxy node requires name, type, server, and port")
 	}
 	a.mu.Lock()
-	profile, ok := a.profileByIDLocked(profileID)
+	_, ok := a.profileByIDLocked(profileID)
 	running := a.coreRunningLocked()
 	activeProfileID := a.store.ActiveProfileID
 	a.mu.Unlock()
 	if !ok {
 		return errors.New("profile not found")
 	}
-	data, err := os.ReadFile(profile.Path)
+	entry, err := a.readCustomNodes(profileID)
 	if err != nil {
-		return err
+		return fmt.Errorf("read custom nodes: %w", err)
 	}
-	var doc yaml.Node
-	if err := yaml.Unmarshal(data, &doc); err != nil {
-		return fmt.Errorf("parse profile YAML: %w", err)
-	}
-	root := yamlRootMapping(&doc)
-	if root == nil {
-		return errors.New("profile YAML root must be a mapping")
-	}
-	proxies := yamlFindOrCreateSequence(root, "proxies")
-	proxyNode := proxyNodeConfigToYAML(node)
-	proxies.Content = append(proxies.Content, proxyNode)
-
-	groups := yamlMappingValue(root, "proxy-groups")
-	if groups != nil && groups.Kind == yaml.SequenceNode {
-		for _, group := range groups.Content {
-			if group.Kind != yaml.MappingNode {
-				continue
-			}
-			gtype := strings.TrimSpace(yamlScalarString(yamlMappingValue(group, "type")))
-			if gtype == "select" {
-				groupProxies := yamlFindOrCreateSequence(group, "proxies")
-				groupProxies.Content = append(groupProxies.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: node.Name})
-				break
-			}
+	for _, existing := range entry.Nodes {
+		if existing.Name == node.Name {
+			return fmt.Errorf("proxy node %q already exists", node.Name)
 		}
 	}
-	if err := writeYAMLNode(profile.Path, &doc); err != nil {
-		return err
+	entry.Nodes = append(entry.Nodes, node)
+	if err := a.writeCustomNodes(profileID, entry); err != nil {
+		return fmt.Errorf("write custom nodes: %w", err)
 	}
-	a.mu.Lock()
-	for i := range a.store.Profiles {
-		if a.store.Profiles[i].ID == profileID {
-			a.store.Profiles[i].UpdatedAt = time.Now().Unix()
-			break
-		}
-	}
-	_ = a.saveStoreLocked()
-	a.mu.Unlock()
 	if running && activeProfileID == profileID {
 		if err := a.reloadActiveRuntimeConfig(); err != nil {
 			a.appendLog("warn", "reload after adding proxy node failed, restarting core: "+err.Error())
 			return a.RestartCore()
 		}
 	}
-	a.appendLog("info", "proxy node added: "+node.Name)
+	a.appendLog("info", "custom proxy node added: "+node.Name)
 	return nil
 }
 
@@ -1983,60 +1993,40 @@ func (a *App) RemoveProxyNode(profileID string, nodeName string) error {
 		return errors.New("node name is empty")
 	}
 	a.mu.Lock()
-	profile, ok := a.profileByIDLocked(profileID)
+	_, ok := a.profileByIDLocked(profileID)
 	running := a.coreRunningLocked()
 	activeProfileID := a.store.ActiveProfileID
 	a.mu.Unlock()
 	if !ok {
 		return errors.New("profile not found")
 	}
-	data, err := os.ReadFile(profile.Path)
+	entry, err := a.readCustomNodes(profileID)
 	if err != nil {
-		return err
+		return fmt.Errorf("read custom nodes: %w", err)
 	}
-	var doc yaml.Node
-	if err := yaml.Unmarshal(data, &doc); err != nil {
-		return fmt.Errorf("parse profile YAML: %w", err)
-	}
-	root := yamlRootMapping(&doc)
-	if root == nil {
-		return errors.New("profile YAML root must be a mapping")
-	}
-	proxies := yamlMappingValue(root, "proxies")
-	if proxies != nil && proxies.Kind == yaml.SequenceNode {
-		proxies.Content = removeYAMLSequenceItemByName(proxies.Content, nodeName)
-	}
-	groups := yamlMappingValue(root, "proxy-groups")
-	if groups != nil && groups.Kind == yaml.SequenceNode {
-		for _, group := range groups.Content {
-			if group.Kind != yaml.MappingNode {
-				continue
-			}
-			groupProxies := yamlMappingValue(group, "proxies")
-			if groupProxies != nil && groupProxies.Kind == yaml.SequenceNode {
-				groupProxies.Content = removeYAMLSequenceItemByName(groupProxies.Content, nodeName)
-			}
+	found := false
+	filtered := make([]ProxyNodeConfig, 0, len(entry.Nodes))
+	for _, n := range entry.Nodes {
+		if n.Name == nodeName {
+			found = true
+			continue
 		}
+		filtered = append(filtered, n)
 	}
-	if err := writeYAMLNode(profile.Path, &doc); err != nil {
-		return err
+	if !found {
+		return fmt.Errorf("node %q is not a custom node and cannot be removed", nodeName)
 	}
-	a.mu.Lock()
-	for i := range a.store.Profiles {
-		if a.store.Profiles[i].ID == profileID {
-			a.store.Profiles[i].UpdatedAt = time.Now().Unix()
-			break
-		}
+	entry.Nodes = filtered
+	if err := a.writeCustomNodes(profileID, entry); err != nil {
+		return fmt.Errorf("write custom nodes: %w", err)
 	}
-	_ = a.saveStoreLocked()
-	a.mu.Unlock()
 	if running && activeProfileID == profileID {
 		if err := a.reloadActiveRuntimeConfig(); err != nil {
 			a.appendLog("warn", "reload after removing proxy node failed, restarting core: "+err.Error())
 			return a.RestartCore()
 		}
 	}
-	a.appendLog("info", "proxy node removed: "+nodeName)
+	a.appendLog("info", "custom proxy node removed: "+nodeName)
 	return nil
 }
 
@@ -2051,73 +2041,26 @@ func (a *App) AddRelayGroup(profileID string, config RelayChainConfig) error {
 		return errors.New("node1 and node2 must be different")
 	}
 	a.mu.Lock()
-	profile, ok := a.profileByIDLocked(profileID)
+	_, ok := a.profileByIDLocked(profileID)
 	running := a.coreRunningLocked()
 	activeProfileID := a.store.ActiveProfileID
 	a.mu.Unlock()
 	if !ok {
 		return errors.New("profile not found")
 	}
-	data, err := os.ReadFile(profile.Path)
+	entry, err := a.readCustomNodes(profileID)
 	if err != nil {
-		return err
+		return fmt.Errorf("read custom nodes: %w", err)
 	}
-	var doc yaml.Node
-	if err := yaml.Unmarshal(data, &doc); err != nil {
-		return fmt.Errorf("parse profile YAML: %w", err)
-	}
-	root := yamlRootMapping(&doc)
-	if root == nil {
-		return errors.New("profile YAML root must be a mapping")
-	}
-	proxies := yamlMappingValue(root, "proxies")
-	if proxies == nil || proxies.Kind != yaml.SequenceNode {
-		return errors.New("no proxies list found in profile")
-	}
-	var node2Config *yaml.Node
-	for _, item := range proxies.Content {
-		if item.Kind != yaml.MappingNode {
-			continue
-		}
-		name := yamlScalarString(yamlMappingValue(item, "name"))
-		if name == config.Node2 {
-			copy := *item
-			node2Config = &copy
-			break
+	for _, existing := range entry.RelayChains {
+		if existing.Name == config.Name {
+			return fmt.Errorf("relay chain %q already exists", config.Name)
 		}
 	}
-	if node2Config == nil {
-		return fmt.Errorf("node %q not found in profile proxies", config.Node2)
+	entry.RelayChains = append(entry.RelayChains, config)
+	if err := a.writeCustomNodes(profileID, entry); err != nil {
+		return fmt.Errorf("write custom nodes: %w", err)
 	}
-	chainProxyName := config.Name + "-chain"
-	chainProxy := deepCopyYAMLNode(node2Config)
-	setYAMLScalar(chainProxy, "name", chainProxyName)
-	setYAMLScalar(chainProxy, "dialer-proxy", config.Node1)
-	proxies.Content = append(proxies.Content, chainProxy)
-
-	groups := yamlFindOrCreateSequence(root, "proxy-groups")
-	chainGroup := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
-	setYAMLScalar(chainGroup, "name", config.Name)
-	setYAMLScalar(chainGroup, "type", "select")
-	groupProxies := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
-	groupProxies.Content = append(groupProxies.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: chainProxyName})
-	chainGroup.Content = append(chainGroup.Content,
-		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "proxies"}, groupProxies,
-	)
-	groups.Content = append(groups.Content, chainGroup)
-
-	if err := writeYAMLNode(profile.Path, &doc); err != nil {
-		return err
-	}
-	a.mu.Lock()
-	for i := range a.store.Profiles {
-		if a.store.Profiles[i].ID == profileID {
-			a.store.Profiles[i].UpdatedAt = time.Now().Unix()
-			break
-		}
-	}
-	_ = a.saveStoreLocked()
-	a.mu.Unlock()
 	if running && activeProfileID == profileID {
 		if err := a.reloadActiveRuntimeConfig(); err != nil {
 			a.appendLog("warn", "reload after adding relay group failed, restarting core: "+err.Error())
@@ -2148,23 +2091,24 @@ func (a *App) GetProfileProxyNames(profileID string) ([]string, error) {
 		return nil, nil
 	}
 	proxies := yamlMappingValue(root, "proxies")
-	if proxies == nil || proxies.Kind != yaml.SequenceNode {
-		return nil, nil
-	}
-	names := make([]string, 0, len(proxies.Content))
-	for _, item := range proxies.Content {
-		if item.Kind != yaml.MappingNode {
-			continue
+	names := make([]string, 0)
+	if proxies != nil && proxies.Kind == yaml.SequenceNode {
+		for _, item := range proxies.Content {
+			if item.Kind != yaml.MappingNode {
+				continue
+			}
+			name := strings.TrimSpace(yamlScalarString(yamlMappingValue(item, "name")))
+			if name != "" {
+				names = append(names, name)
+			}
 		}
-		name := strings.TrimSpace(yamlScalarString(yamlMappingValue(item, "name")))
-		if name != "" {
-			names = append(names, name)
-		}
 	}
-	sort.Strings(names)
+	entry, _ := a.readCustomNodes(profileID)
+	for _, n := range entry.Nodes {
+		names = append(names, n.Name)
+	}
 	return names, nil
 }
-
 func yamlFindOrCreateSequence(mapping *yaml.Node, key string) *yaml.Node {
 	node := yamlMappingValue(mapping, key)
 	if node != nil && node.Kind == yaml.SequenceNode {
@@ -2839,6 +2783,22 @@ func (a *App) saveStoreLocked() error {
 	return os.WriteFile(a.storePath, data, 0o644)
 }
 
+func (a *App) activeCustomNodeNamesLocked() []string {
+	profile, ok := a.activeProfileLocked()
+	if !ok {
+		return nil
+	}
+	entry, err := a.readCustomNodes(profile.ID)
+	if err != nil {
+		return nil
+	}
+	names := make([]string, len(entry.Nodes))
+	for i, n := range entry.Nodes {
+		names[i] = n.Name
+	}
+	return names
+}
+
 func (a *App) activeProfileLocked() (Profile, bool) {
 	for _, profile := range a.store.Profiles {
 		if profile.ID == a.store.ActiveProfileID {
@@ -3002,7 +2962,7 @@ func existingFile(path string) (string, bool) {
 	return path, true
 }
 
-func mergeRuntimeConfig(content []byte, settings Settings, controller string, customRules []CustomRule) ([]byte, error) {
+func mergeRuntimeConfig(content []byte, settings Settings, controller string, customRules []CustomRule, customNodes CustomNodeEntry) ([]byte, error) {
 	var doc yaml.Node
 	if err := yaml.Unmarshal(content, &doc); err != nil {
 		return nil, fmt.Errorf("parse profile YAML: %w", err)
@@ -3026,6 +2986,7 @@ func mergeRuntimeConfig(content []byte, settings Settings, controller string, cu
 	writeTunYAML(tun, settings)
 	setYAMLNode(root, "tun", tun)
 	prependRules(root, customRules)
+	mergeCustomNodesIntoYAML(root, customNodes)
 
 	var output bytes.Buffer
 	encoder := yaml.NewEncoder(&output)
@@ -3038,6 +2999,100 @@ func mergeRuntimeConfig(content []byte, settings Settings, controller string, cu
 		return nil, err
 	}
 	return output.Bytes(), nil
+}
+
+// mergeCustomNodesIntoYAML injects custom proxy nodes and relay chains into the YAML config.
+// Custom nodes are added to the proxies list and grouped under a "Custom" proxy group.
+// Each relay chain creates a chain proxy (copy of node2 with dialer-proxy=node1) and its own select group.
+func mergeCustomNodesIntoYAML(root *yaml.Node, entry CustomNodeEntry) {
+	if len(entry.Nodes) == 0 && len(entry.RelayChains) == 0 {
+		return
+	}
+
+	proxies := yamlFindOrCreateSequence(root, "proxies")
+
+	// Collect all existing proxy names for chain validation
+	existingNames := make(map[string]bool)
+	for _, item := range proxies.Content {
+		if item.Kind == yaml.MappingNode {
+			name := yamlScalarString(yamlMappingValue(item, "name"))
+			if name != "" {
+				existingNames[name] = true
+			}
+		}
+	}
+
+	// Add custom nodes
+	customNames := make([]string, 0, len(entry.Nodes))
+	for _, node := range entry.Nodes {
+		existingNames[node.Name] = true
+		customNames = append(customNames, node.Name)
+		proxies.Content = append(proxies.Content, proxyNodeConfigToYAML(node))
+	}
+
+	// Add relay chains: copy of node2 with dialer-proxy pointing to node1
+	for _, chain := range entry.RelayChains {
+		chainProxyName := chain.Name + "-chain"
+		// Find node2 config in proxies (either subscription or custom)
+		var node2Config *yaml.Node
+		for _, item := range proxies.Content {
+			if item.Kind == yaml.MappingNode {
+				name := yamlScalarString(yamlMappingValue(item, "name"))
+				if name == chain.Node2 {
+					copyNode := *item
+					node2Config = &copyNode
+					break
+				}
+			}
+		}
+		if node2Config == nil {
+			continue
+		}
+		chainProxy := deepCopyYAMLNode(node2Config)
+		setYAMLScalar(chainProxy, "name", chainProxyName)
+		setYAMLScalar(chainProxy, "dialer-proxy", chain.Node1)
+		proxies.Content = append(proxies.Content, chainProxy)
+
+		// Create a select group for this chain
+		groups := yamlFindOrCreateSequence(root, "proxy-groups")
+		chainGroup := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		setYAMLScalar(chainGroup, "name", chain.Name)
+		setYAMLScalar(chainGroup, "type", "select")
+		groupProxies := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+		groupProxies.Content = append(groupProxies.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: chainProxyName})
+		chainGroup.Content = append(chainGroup.Content,
+			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "proxies"}, groupProxies,
+		)
+		groups.Content = append(groups.Content, chainGroup)
+	}
+
+	// Add/update "Custom" proxy group with all custom node names
+	if len(customNames) > 0 {
+		groups := yamlFindOrCreateSequence(root, "proxy-groups")
+		// Look for existing "Custom" group
+		var customGroup *yaml.Node
+		for _, g := range groups.Content {
+			if g.Kind == yaml.MappingNode {
+				gname := yamlScalarString(yamlMappingValue(g, "name"))
+				if gname == "Custom" {
+					customGroup = g
+					break
+				}
+			}
+		}
+		if customGroup == nil {
+			customGroup = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+			setYAMLScalar(customGroup, "name", "Custom")
+			setYAMLScalar(customGroup, "type", "select")
+			groups.Content = append(groups.Content, customGroup)
+		}
+		groupProxies := yamlFindOrCreateSequence(customGroup, "proxies")
+		// Clear existing custom proxy references and rebuild
+		groupProxies.Content = nil
+		for _, name := range customNames {
+			groupProxies.Content = append(groupProxies.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: name})
+		}
+	}
 }
 
 func writeTunYAML(tun *yaml.Node, settings Settings) {
@@ -3229,7 +3284,11 @@ func (a *App) buildRuntimeConfig(profile Profile, settings Settings) (string, er
 	if err != nil {
 		return "", err
 	}
-	merged, err := mergeRuntimeConfig(content, settings, controller, customRules)
+	customNodes, err := a.readCustomNodes(profile.ID)
+	if err != nil {
+		return "", err
+	}
+	merged, err := mergeRuntimeConfig(content, settings, controller, customRules, customNodes)
 	if err != nil {
 		return "", err
 	}

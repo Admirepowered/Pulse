@@ -121,7 +121,10 @@ jobs:
 
       - name: Test Go
         if: runner.os == 'Windows'
-        run: go test ./...
+        shell: bash
+        # Exclude android/ packages — they require the Android NDK and are
+        # built separately in the build-android workflow.
+        run: go test $(go list ./... | grep -v '/android/')
 
       - name: Resolve Artifact Name
         id: artifact

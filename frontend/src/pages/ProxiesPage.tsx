@@ -4,7 +4,7 @@ import {SearchBox, StatusPill} from '../components/common';
 import type {Translator} from '../i18n';
 import type {ProxyGroup} from '../types';
 
-export function ProxiesPage({groups, query, t, testingGroup, groupStatus, onQueryChange, onSelect, onTestGroup, onTestNode, onAddNode, onCreateChain, onRemoveNode}: {
+export function ProxiesPage({groups, query, t, testingGroup, groupStatus, onQueryChange, onSelect, onTestGroup, onTestNode, onAddNode, onCreateChain, onRemoveNode, customNodeNames}: {
     groups: ProxyGroup[];
     query: string;
     t: Translator;
@@ -17,6 +17,7 @@ export function ProxiesPage({groups, query, t, testingGroup, groupStatus, onQuer
     onAddNode?: () => void;
     onCreateChain?: () => void;
     onRemoveNode?: (group: string, node: string) => void;
+    customNodeNames?: string[];
 }) {
     const [menu, setMenu] = useState<{ x: number; y: number; group: string; node: string } | null>(null);
 
@@ -99,7 +100,7 @@ export function ProxiesPage({groups, query, t, testingGroup, groupStatus, onQuer
                     }}>
                         <TimerReset size={15}/>{t('testNode')}
                     </button>
-                    {onRemoveNode && (
+                    {onRemoveNode && (!customNodeNames || customNodeNames.includes(menu.node)) && (
                         <button onClick={() => {
                             onRemoveNode(menu.group, menu.node);
                             setMenu(null);

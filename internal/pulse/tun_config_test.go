@@ -17,7 +17,7 @@ func TestMergeRuntimeConfigWritesTunSettings(t *testing.T) {
 	settings.TunIncludeIF = []string{"eth0"}
 	settings.TunIncludeUID = []int{0}
 
-	output, err := mergeRuntimeConfig([]byte("proxies: []\nproxy-groups: []\nrules: []\n"), settings, "127.0.0.1:9090", nil)
+	output, err := mergeRuntimeConfig([]byte("proxies: []\nproxy-groups: []\nrules: []\n"), settings, "127.0.0.1:9090", nil, CustomNodeEntry{})
 	if err != nil {
 		t.Fatal(err)
 	}

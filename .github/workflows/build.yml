@@ -48,7 +48,7 @@ jobs:
             webkit_package: libwebkit2gtk-4.1-dev
             kind: linux
           - name: macOS ARM64
-            os: macos-14
+            os: macos-15
             target: build-macos-arm64
             print: print-macos-arm64-artifact
             kind: macos

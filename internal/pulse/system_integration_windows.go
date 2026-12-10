@@ -3,11 +3,15 @@
 package pulse
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"syscall"
+	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
@@ -132,7 +136,7 @@ func configureSystemProxy(settings Settings, enabled bool) error {
 	if port <= 0 {
 		port = defaultSettings().MixedPort
 	}
-	server := fmt.Sprintf("http=127.0.0.1:%d;https=127.0.0.1:%d;socks=127.0.0.1:%d", port, port, port)
+	server := fmt.Sprintf("127.0.0.1:%d", port)
 	if err := key.SetDWordValue("ProxyEnable", 1); err != nil {
 		return err
 	}
@@ -180,6 +184,70 @@ func isProcessElevated() bool {
 	return windows.GetCurrentProcessToken().IsElevated()
 }
 
+const waitPIDFlag = "--wait-pid"
+
+func WaitForParentProcessExit(args []string) {
+	pid := parseWaitPIDArg(args)
+	if pid <= 0 || pid == os.Getpid() {
+		return
+	}
+	handle, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(pid))
+	if err != nil {
+		return
+	}
+	defer windows.CloseHandle(handle)
+	_, _ = windows.WaitForSingleObject(handle, 10_000)
+	time.Sleep(150 * time.Millisecond)
+}
+
+func parseWaitPIDArg(args []string) int {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == waitPIDFlag && i+1 < len(args) {
+			pid, err := strconv.Atoi(strings.TrimSpace(args[i+1]))
+			if err == nil && pid > 0 {
+				return pid
+			}
+		}
+		if strings.HasPrefix(arg, waitPIDFlag+"=") {
+			pid, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(arg, waitPIDFlag+"=")))
+			if err == nil && pid > 0 {
+				return pid
+			}
+		}
+	}
+	return 0
+}
+
+func buildAdminRelaunchArgs(currentArgs []string, extraArgs []string, currentPID int) []string {
+	out := make([]string, 0, len(currentArgs)+len(extraArgs)+3)
+	for i := 0; i < len(currentArgs); i++ {
+		arg := currentArgs[i]
+		if arg == "--start-hidden" || arg == "-start-hidden" || arg == "--start-visible" || arg == "-start-visible" {
+			continue
+		}
+		if arg == waitPIDFlag {
+			i++
+			continue
+		}
+		if strings.HasPrefix(arg, waitPIDFlag+"=") {
+			continue
+		}
+		out = append(out, arg)
+	}
+	for _, arg := range extraArgs {
+		if arg == "--start-hidden" || arg == "-start-hidden" || arg == "--start-visible" || arg == "-start-visible" {
+			continue
+		}
+		out = append(out, arg)
+	}
+	out = append(out, "--start-visible")
+	if currentPID > 0 {
+		out = append(out, waitPIDFlag, strconv.Itoa(currentPID))
+	}
+	return out
+}
+
 func relaunchAsAdministrator() error {
 	return relaunchAsAdministratorWithArgs(nil)
 }
@@ -190,24 +258,61 @@ func relaunchAsAdministratorWithArgs(extraArgs []string) error {
 		return err
 	}
 	directory := filepathForShellExecute(executable)
-	args := append([]string{}, os.Args[1:]...)
-	if len(extraArgs) > 0 {
-		args = append(args, extraArgs...)
-	}
-	script, err := writeAdminRelaunchScript(executable, directory, args)
+	args := buildAdminRelaunchArgs(os.Args[1:], extraArgs, os.Getpid())
+	return launchElevatedProcess(executable, joinWindowsArgs(args), directory, windows.SW_SHOWNORMAL)
+}
+
+func launchElevatedProcess(executable, parameters, directory string, showCmd int32) error {
+	verbPtr, err := windows.UTF16PtrFromString("runas")
 	if err != nil {
 		return err
 	}
-	// cmd.exe is launched with /C and "start /MIN" so the batch window
-	// itself does not pop up. The batch script kills the current
-	// non-elevated process, then launches PowerShell with
-	// Start-Process -Verb RunAs, then schedules a hidden cmd that
-	// deletes the script after 2s. The cleanup cmd leaves a brief
-	// background window; the PowerShell relaunch is the one that
-	// actually prompts the user.
-	cmd := exec.Command("cmd.exe", "/C", "start", "", "/MIN", script)
-	setCoreProcessOptions(cmd)
-	return cmd.Start()
+	filePtr, err := windows.UTF16PtrFromString(executable)
+	if err != nil {
+		return err
+	}
+	var paramsPtr *uint16
+	if strings.TrimSpace(parameters) != "" {
+		paramsPtr, err = windows.UTF16PtrFromString(parameters)
+		if err != nil {
+			return err
+		}
+	}
+	var dirPtr *uint16
+	if strings.TrimSpace(directory) != "" {
+		dirPtr, err = windows.UTF16PtrFromString(directory)
+		if err != nil {
+			return err
+		}
+	}
+	shell32 := windows.NewLazySystemDLL("shell32.dll")
+	shellExecute := shell32.NewProc("ShellExecuteW")
+	ret, _, callErr := shellExecute.Call(
+		0,
+		uintptr(unsafe.Pointer(verbPtr)),
+		uintptr(unsafe.Pointer(filePtr)),
+		uintptr(unsafe.Pointer(paramsPtr)),
+		uintptr(unsafe.Pointer(dirPtr)),
+		uintptr(showCmd),
+	)
+	if ret <= 32 {
+		if errors.Is(callErr, windows.ERROR_CANCELLED) || ret == 5 {
+			return errors.New("管理员权限请求已取消")
+		}
+		if callErr != nil && callErr != syscall.Errno(0) {
+			return fmt.Errorf("request administrator elevation failed: %w", callErr)
+		}
+		return fmt.Errorf("request administrator elevation failed (code %d)", ret)
+	}
+	return nil
+}
+
+func joinWindowsArgs(args []string) string {
+	parts := make([]string, 0, len(args))
+	for _, arg := range args {
+		parts = append(parts, quoteWindowsArg(arg))
+	}
+	return strings.Join(parts, " ")
 }
 
 func writeAdminRelaunchScript(executable, directory string, args []string) (string, error) {

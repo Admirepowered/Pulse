@@ -132,6 +132,7 @@ export type RuntimeState = {
     startedAt: number;
     dataDir: string;
     activeProfile: string;
+    activeProfileId: string;
     profiles: Profile[];
     settings: Settings;
     traffic: TrafficSnapshot;
@@ -228,6 +229,7 @@ export type ProxyNodeConfig = {
     network?: string;
     wsHost?: string;
     wsPath?: string;
+    tls?: boolean;
     sni?: string;
     skipVerify?: boolean;
     udp?: boolean;
@@ -345,6 +347,7 @@ export const emptySnapshot: RuntimeState = {
     startedAt: 0,
     dataDir: '',
     activeProfile: '',
+    activeProfileId: '',
     profiles: [],
     settings: emptySettings,
     traffic: {up: 0, down: 0},

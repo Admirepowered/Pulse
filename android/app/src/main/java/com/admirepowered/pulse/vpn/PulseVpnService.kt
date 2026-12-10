@@ -17,14 +17,17 @@ import com.admirepowered.pulse.MainActivity
 import com.admirepowered.pulse.R
 import com.admirepowered.pulse.core.PulseCoreBridge
 import com.admirepowered.pulse.core.PulseCustomRuleStore
+import com.admirepowered.pulse.core.PulseExternalResourceStore
 import com.admirepowered.pulse.core.PulseLogStore
 import com.admirepowered.pulse.core.PulseProfileStore
 import com.admirepowered.pulse.core.PulseSettingsStore
 import com.admirepowered.pulse.quick.PulseTileService
 import java.io.IOException
+import java.util.concurrent.Executors
 
 class PulseVpnService : VpnService() {
     private var tunFd: ParcelFileDescriptor? = null
+    private val coreExecutor = Executors.newSingleThreadExecutor()
 
     override fun onCreate() {
         super.onCreate()
@@ -33,17 +36,30 @@ class PulseVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_STOP -> stopVpn(stopService = true)
-            ACTION_RESTART -> restartVpn()
-            ACTION_RELOAD_CORE -> reloadCore()
-            ACTION_SET_MODE -> setMode(intent.getStringExtra(EXTRA_MODE))
+            ACTION_STOP -> coreExecutor.execute { stopVpn(stopService = true) }
+            ACTION_RESTART -> {
+                startForeground(NOTIFICATION_ID, buildNotification())
+                coreExecutor.execute { restartVpn() }
+            }
+            ACTION_RELOAD_CORE -> {
+                startForeground(NOTIFICATION_ID, buildNotification())
+                coreExecutor.execute { reloadCore() }
+            }
+            ACTION_SET_MODE -> {
+                val mode = intent.getStringExtra(EXTRA_MODE)
+                coreExecutor.execute { setMode(mode) }
+            }
             ACTION_REFRESH_STATUS_UI -> refreshStatusUi()
-            else -> startVpn()
+            else -> {
+                startForeground(NOTIFICATION_ID, buildNotification())
+                coreExecutor.execute { startVpn() }
+            }
         }
         return START_STICKY
     }
 
     override fun onDestroy() {
+        coreExecutor.shutdownNow()
         stopVpn(stopService = false)
         super.onDestroy()
     }
@@ -70,6 +86,7 @@ class PulseVpnService : VpnService() {
             return
         }
         val profile = PulseProfileStore.active(this)
+        PulseExternalResourceStore.ensureBundled(this)
         PulseLogStore.info(this, "使用配置启动 mihomo: ${profile.name}")
         val runtimeProfile = PulseCustomRuleStore.runtimeProfile(this, profile, settings)
         val coreFd = ParcelFileDescriptor.dup(establishedTun.fileDescriptor).detachFd()
@@ -99,6 +116,7 @@ class PulseVpnService : VpnService() {
         }
         val settings = PulseSettingsStore.load(this)
         val profile = PulseProfileStore.active(this)
+        PulseExternalResourceStore.ensureBundled(this)
         val runtimeProfile = PulseCustomRuleStore.runtimeProfile(this, profile, settings)
         PulseLogStore.info(this, "重载 mihomo 配置: ${profile.name}")
         val coreFd = ParcelFileDescriptor.dup(activeTun.fileDescriptor).detachFd()

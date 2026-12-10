@@ -85,6 +85,18 @@ jobs:
         run: |
           echo "sdk.dir=$ANDROID_HOME" > android/local.properties
 
+      - name: Download Bundled Geodata
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p android/app/src/main/assets/geodata
+          curl -fL --retry 3 --retry-delay 2 -o android/app/src/main/assets/geodata/GeoSite.dat \
+            https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat
+          curl -fL --retry 3 --retry-delay 2 -o android/app/src/main/assets/geodata/geoip.metadb \
+            https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb
+          test -s android/app/src/main/assets/geodata/GeoSite.dat
+          test -s android/app/src/main/assets/geodata/geoip.metadb
+
       - name: Build APK
         shell: bash
         env:

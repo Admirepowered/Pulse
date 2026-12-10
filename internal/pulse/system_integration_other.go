@@ -30,6 +30,12 @@ func relaunchAsAdministrator() error {
 // isProcessElevated() always returns true there (the surrounding caller
 // only triggers the relaunch when not elevated). The stub exists so
 // app.go compiles cross-platform.
+func WaitForParentProcessExit(args []string) {}
+
+func launchElevatedProcess(executable, parameters, directory string, showCmd int32) error {
+	return nil
+}
+
 func relaunchAsAdministratorWithArgs(extraArgs []string) error {
 	return nil
 }

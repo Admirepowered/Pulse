@@ -30,6 +30,7 @@ import {
     CloseWindow,
     DeleteProfile,
     DeleteBackgroundImage,
+    EventsOn,
     ExitKeepServiceRunning,
     FetchConnections,
     FetchProviders,
@@ -69,6 +70,7 @@ import {
     UpdateProfileSource,
     UpdateProfileWithProxy,
     UpdateProvider,
+    UpdateStartupService,
     WindowToggleMaximise,
 } from './api';
 import {formatBytes, noticeError, StatusPill} from './components/common';
@@ -282,11 +284,12 @@ function App() {
     }, [persistSettings]);
 
     const activeProfileID = useMemo(() => {
+        if (snapshot.activeProfileId) return snapshot.activeProfileId;
         const name = snapshot.activeProfile;
         if (!name) return '';
         const profile = snapshot.profiles.find((p) => p.name === name);
         return profile ? profile.id : '';
-    }, [snapshot.activeProfile, snapshot.profiles]);
+    }, [snapshot.activeProfile, snapshot.activeProfileId, snapshot.profiles]);
 
     const handleOpenNodeEditor = useCallback(() => {
         if (!activeProfileID) {
@@ -302,17 +305,18 @@ function App() {
             return;
         }
         setNodeEditorOpen(false);
-        await run(() => AddProxyNode(activeProfileID, new Models.ProxyNodeConfig(node)));
-        setNotice(t('nodeAdded'));
+        const ok = await run(() => AddProxyNode(activeProfileID, new Models.ProxyNodeConfig(node)));
+        if (ok) setNotice(t('nodeAdded'));
     }, [activeProfileID, run, t]);
 
     const handleRemoveNode = useCallback(async (group: string, nodeName: string) => {
+        void group;
         if (!activeProfileID) {
             setNotice(t('selectProfileFirst'));
             return;
         }
-        await run(() => RemoveProxyNode(activeProfileID, nodeName));
-        setNotice(t('nodeRemoved'));
+        const ok = await run(() => RemoveProxyNode(activeProfileID, nodeName));
+        if (ok) setNotice(t('nodeRemoved'));
     }, [activeProfileID, run, t]);
 
     const handleOpenChainEditor = useCallback(async () => {
@@ -334,9 +338,39 @@ function App() {
 
     const handleCreateChain = useCallback(async (config: RelayChainConfig) => {
         setChainEditorOpen(false);
-        await run(() => AddRelayGroup(activeProfileID, new Models.RelayChainConfig(config)));
-        setNotice(t('chainCreated'));
+        const ok = await run(() => AddRelayGroup(activeProfileID, new Models.RelayChainConfig(config)));
+        if (ok) setNotice(t('chainCreated'));
     }, [activeProfileID, run, t]);
+
+    const handleActivateProfile = useCallback(async (id: string) => {
+        const target = snapshot.profiles.find((p) => p.id === id);
+        const prevActiveProfile = snapshot.activeProfile;
+        const prevActiveProfileId = snapshot.activeProfileId;
+        if (target) {
+            setSnapshot((current) => ({
+                ...current,
+                activeProfile: target.name,
+                activeProfileId: target.id,
+            }));
+        }
+        setGroups([]);
+        setRules([]);
+        const ok = await run(() => SetActiveProfile(id), t('switchedProfile'));
+        if (!ok) {
+            setSnapshot((current) => ({
+                ...current,
+                activeProfile: prevActiveProfile,
+                activeProfileId: prevActiveProfileId,
+            }));
+            return;
+        }
+        setNotice(t('switchedProfile'));
+        Promise.allSettled([
+            FetchProxyGroups().then((next) => setGroups(next as ProxyGroup[])),
+            FetchRules().then((next) => setRules(next as RuleRow[])),
+            FetchProviders().then((next) => setProviders(next as ProviderRow[])),
+        ]).catch(() => undefined);
+    }, [run, snapshot.activeProfile, snapshot.activeProfileId, snapshot.profiles, t]);
 
     useEffect(() => {
         refreshSnapshot().catch((error) => setNotice(String(error)));
@@ -393,6 +427,16 @@ function App() {
             refreshPageData(tab).catch(() => undefined);
         }, tab === 'logs' || tab === 'connections' || tab === 'dashboard' ? 2000 : 4500);
         return () => window.clearInterval(timer);
+    }, [refreshPageData, refreshSnapshot, tab]);
+
+    useEffect(() => {
+        const cancel = EventsOn('pulse:state-changed', () => {
+            refreshSnapshot().catch(() => undefined);
+            refreshPageData(tab).catch(() => undefined);
+        });
+        return () => {
+            if (typeof cancel === 'function') cancel();
+        };
     }, [refreshPageData, refreshSnapshot, tab]);
 
     useEffect(() => {
@@ -673,6 +717,10 @@ function App() {
                         {serviceUpdateVisible && (
                             <div className="notice serviceNotice">
                                 <span>{t('serviceUpdateAvailable')}{serviceNumberText ? ` (${serviceNumberText})` : ''}</span>
+                                <button className="noticeAction" disabled={busy} onClick={() => run(UpdateStartupService)}>
+                                    <Shield size={14}/>
+                                    {t('updateService')}
+                                </button>
                             </div>
                         )}
                         {geodataVisible && (
@@ -735,7 +783,7 @@ function App() {
                         updatingProfiles={profileUpdateStatus}
                         updatingProviders={providerUpdateStatus}
                         onOpenGithub={() => run(() => OpenURL('https://github.com/Admirepowered/Pulse'))}
-                        onActivate={(id) => run(() => SetActiveProfile(id), t('switchedProfile'))}
+                        onActivate={handleActivateProfile}
                         onEdit={openEditor}
                         onRename={(profile, name) => run(() => RenameProfile(profile.id, name))}
                         onUpdateSource={(profile, source) => run(() => UpdateProfileSource(profile.id, source))}

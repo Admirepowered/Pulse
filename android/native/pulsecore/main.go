@@ -223,6 +223,7 @@ func androidConfigBytes(configPath string, tunFD int, allowLan bool) ([]byte, er
 		root["log-level"] = "silent"
 	}
 	root["external-controller"] = "127.0.0.1:9090"
+	root["secret"] = ""
 	root["allow-lan"] = allowLan
 	return yaml.Marshal(root)
 }

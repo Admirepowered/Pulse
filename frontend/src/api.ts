@@ -46,6 +46,7 @@
     UpdateProfileSource,
     UpdateProfileWithProxy,
     UpdateProvider,
+    UpdateStartupService,
 } from '../wailsjs/go/pulse/App';
 export {pulse as Models} from '../wailsjs/go/models';
-export {OnFileDrop, OnFileDropOff, WindowToggleMaximise} from '../wailsjs/runtime/runtime';
+export {EventsOn, OnFileDrop, OnFileDropOff, WindowToggleMaximise} from '../wailsjs/runtime/runtime';

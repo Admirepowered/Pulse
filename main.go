@@ -16,6 +16,7 @@ var assets embed.FS
 
 func main() {
 	args := os.Args[1:]
+	pulse.WaitForParentProcessExit(args)
 	startHidden := !hasStartVisibleArg(args)
 	if hasStartHiddenArg(args) {
 		startHidden = true

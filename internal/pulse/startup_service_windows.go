@@ -52,6 +52,7 @@ type startupServiceConfig struct {
 	WorkingDirectory string   `json:"workingDirectory"`
 	Arguments        []string `json:"arguments"`
 	Daemon           bool     `json:"daemon"`
+	StartSignal      string   `json:"startSignal"`
 	StopSignal       string   `json:"stopSignal"`
 	ReloadSignal     string   `json:"reloadSignal"`
 	UserSession      bool     `json:"userSession"`
@@ -109,12 +110,20 @@ func startupServiceBuildStatus(dataDir string, settings Settings) (string, bool)
 }
 
 func startupServiceRegistered() bool {
+	return windowsServiceRegistered(startupServiceName)
+}
+
+func coreServiceRegistered() bool {
+	return windowsServiceRegistered(coreServiceName)
+}
+
+func windowsServiceRegistered(name string) bool {
 	manager, err := mgr.Connect()
 	if err != nil {
 		return false
 	}
 	defer manager.Disconnect()
-	namePtr, err := windows.UTF16PtrFromString(startupServiceName)
+	namePtr, err := windows.UTF16PtrFromString(name)
 	if err != nil {
 		return false
 	}
@@ -180,8 +189,10 @@ func setServiceAutoStart(dataDir string, settings Settings, enabled bool) error 
 		return fmt.Errorf("connect service manager: %w", err)
 	}
 	defer manager.Disconnect()
-	if err := deleteServiceIfExists(manager, startupServiceName, 8*time.Second); err != nil {
-		return fmt.Errorf("remove old startup service: %w", err)
+	// Stop the core service first so ensureStartupServiceExecutable can safely
+	// replace PulseStartupService.exe if an updated helper binary is embedded.
+	if err := stopRegisteredServiceAndWait(coreServiceName, 8*time.Second); err != nil {
+		return fmt.Errorf("stop existing core service: %w", err)
 	}
 	servicePath, err := ensureStartupServiceExecutable(dataDir)
 	if err != nil {
@@ -193,6 +204,9 @@ func setServiceAutoStart(dataDir string, settings Settings, enabled bool) error 
 	runtimeConfig := filepath.Join(dataDir, "pulse-runtime.yaml")
 	if _, err := writeCoreServiceConfig(dataDir, settings, runtimeConfig); err != nil {
 		return err
+	}
+	if err := deleteServiceIfExists(manager, startupServiceName, 8*time.Second); err != nil {
+		return fmt.Errorf("remove old startup service: %w", err)
 	}
 
 	config := mgr.Config{
@@ -227,6 +241,8 @@ func startServiceCore(dataDir string, settings Settings, runtimeConfig string) e
 		return err
 	}
 	if isCoreServiceRunning() {
+		// Service is already resident (possibly paused after a user stop); signal it to start mihomo.
+		_ = os.WriteFile(filepath.Join(dataDir, "pulse-core-start.signal"), []byte(fmt.Sprintf("%d", time.Now().UnixNano())), 0o644)
 		return nil
 	}
 	if err := ensureCoreServiceRegistered(servicePath, true); err != nil {
@@ -242,7 +258,7 @@ func startManagedHelperCore(dataDir string, settings Settings, runtimeConfig str
 	}
 	cmd := exec.Command(servicePath, "run", "--config", coreServiceConfigFile)
 	cmd.Dir = filepath.Dir(servicePath)
-	setCoreProcessOptions(cmd)
+	setDetachedCoreProcessOptions(cmd)
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
@@ -257,6 +273,7 @@ func writeCoreServiceConfig(dataDir string, settings Settings, runtimeConfig str
 	config := startupServiceConfig{
 		WorkingDirectory: dataDir,
 		Daemon:           true,
+		StartSignal:      filepath.Join(dataDir, "pulse-core-start.signal"),
 		StopSignal:       filepath.Join(dataDir, "pulse-core-stop.signal"),
 		ReloadSignal:     filepath.Join(dataDir, "pulse-core-reload.signal"),
 		UserSession:      false,
@@ -289,12 +306,9 @@ func writeCoreServiceConfig(dataDir string, settings Settings, runtimeConfig str
 
 func stopServiceCore(dataDir string) error {
 	if dataDir != "" {
-		_ = os.WriteFile(filepath.Join(dataDir, "pulse-core-stop.signal"), []byte(fmt.Sprintf("%d", time.Now().UnixNano())), 0o644)
+		return os.WriteFile(filepath.Join(dataDir, "pulse-core-stop.signal"), []byte(fmt.Sprintf("%d", time.Now().UnixNano())), 0o644)
 	}
-	if !isProcessElevated() {
-		return nil
-	}
-	return stopRegisteredService(coreServiceName)
+	return nil
 }
 
 func ensureCoreServiceRegistered(servicePath string, automatic bool) error {
@@ -329,8 +343,11 @@ func ensureCoreServiceRegistered(servicePath string, automatic bool) error {
 	// UpdateConfig can fail when the service is running; only update when
 	// the service is stopped, so we don't break reconnection after an
 	// app restart.
-	if err := service.UpdateConfig(config); err != nil {
-		return fmt.Errorf("update core service: %w", err)
+	status, queryErr := service.Query()
+	if queryErr != nil || status.State == svc.Stopped {
+		if err := service.UpdateConfig(config); err != nil {
+			return fmt.Errorf("update core service: %w", err)
+		}
 	}
 	return nil
 }
@@ -384,6 +401,30 @@ func stopRegisteredService(name string) error {
 		return fmt.Errorf("stop service %s: %w", name, err)
 	}
 	return nil
+}
+
+func stopRegisteredServiceAndWait(name string, timeout time.Duration) error {
+	manager, err := mgr.Connect()
+	if err != nil {
+		return fmt.Errorf("connect service manager: %w", err)
+	}
+	defer manager.Disconnect()
+	service, err := manager.OpenService(name)
+	if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open service %s: %w", name, err)
+	}
+	defer service.Close()
+	status, queryErr := service.Query()
+	if queryErr == nil && status.State == svc.Stopped {
+		return nil
+	}
+	if _, err := service.Control(svc.Stop); err != nil && !errors.Is(err, windows.ERROR_SERVICE_NOT_ACTIVE) {
+		return fmt.Errorf("stop service %s: %w", name, err)
+	}
+	return waitForServiceState(service, svc.Stopped, timeout)
 }
 
 func deleteServiceIfExists(manager *mgr.Mgr, name string, timeout time.Duration) error {

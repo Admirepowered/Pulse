@@ -74,7 +74,7 @@ func (a *App) EnsureGeodata() error {
 		if ok, err := existingNonEmptyFile(target); err == nil && ok {
 			continue
 		}
-		if err := a.copyBundledGeodataFile(file, target); err == nil {
+		if err := a.moveBundledGeodataFile(file, target); err == nil {
 			continue
 		} else {
 			a.appendLog("warn", "bundled geodata unavailable: "+file.Name+" "+err.Error())
@@ -104,50 +104,92 @@ func existingNonEmptyFile(path string) (bool, error) {
 	return !info.IsDir() && info.Size() > 0, nil
 }
 
-func (a *App) copyBundledGeodataFile(file geodataFile, target string) error {
-	executable, err := os.Executable()
+func (a *App) moveBundledGeodataFile(file geodataFile, target string) error {
+	candidates := bundledGeodataCandidates(file.Name)
+	targetAbs, _ := filepath.Abs(target)
+	for _, candidate := range candidates {
+		candAbs, err := filepath.Abs(candidate)
+		if err != nil {
+			candAbs = candidate
+		}
+		if targetAbs != "" && strings.EqualFold(candAbs, targetAbs) {
+			continue
+		}
+		if ok, err := existingNonEmptyFile(candAbs); err != nil || !ok {
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return err
+		}
+		if err := moveFileToTarget(candAbs, target); err != nil {
+			return err
+		}
+		a.appendLog("info", "geodata moved to data directory: "+candAbs+" -> "+target)
+		return nil
+	}
+	return os.ErrNotExist
+}
+
+func bundledGeodataCandidates(fileName string) []string {
+	names := uniqueStrings([]string{
+		fileName,
+		strings.ToLower(fileName),
+		strings.ReplaceAll(fileName, "geoip", "GeoIP"),
+	})
+	roots := make([]string, 0, 3)
+	if cwd, err := os.Getwd(); err == nil && cwd != "" {
+		roots = append(roots, cwd)
+	}
+	if executable, err := os.Executable(); err == nil && executable != "" {
+		exeDir := filepath.Dir(executable)
+		roots = append(roots, exeDir, filepath.Join(exeDir, "..", "Resources"))
+	}
+	roots = uniqueStrings(roots)
+	candidates := make([]string, 0, len(roots)*len(names))
+	for _, root := range roots {
+		for _, name := range names {
+			candidates = append(candidates, filepath.Join(root, name))
+		}
+	}
+	return candidates
+}
+
+func moveFileToTarget(source string, target string) error {
+	if err := os.Rename(source, target); err == nil {
+		return nil
+	}
+	input, err := os.Open(source)
 	if err != nil {
 		return err
 	}
-	candidates := []string{
-		filepath.Join(filepath.Dir(executable), file.Name),
-		filepath.Join(filepath.Dir(executable), strings.ToLower(file.Name)),
-		filepath.Join(".", file.Name),
-		filepath.Join(".", strings.ToLower(file.Name)),
+	tempPath := target + ".part"
+	output, err := os.Create(tempPath)
+	if err != nil {
+		_ = input.Close()
+		return err
 	}
-	for _, candidate := range candidates {
-		if ok, err := existingNonEmptyFile(candidate); err == nil && ok {
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-				return err
-			}
-			input, err := os.Open(candidate)
-			if err != nil {
-				return err
-			}
-			defer input.Close()
-			tempPath := target + ".part"
-			output, err := os.Create(tempPath)
-			if err != nil {
-				return err
-			}
-			if _, err := io.Copy(output, input); err != nil {
-				_ = output.Close()
-				_ = os.Remove(tempPath)
-				return err
-			}
-			if err := output.Close(); err != nil {
-				_ = os.Remove(tempPath)
-				return err
-			}
-			if err := os.Rename(tempPath, target); err != nil {
-				_ = os.Remove(tempPath)
-				return err
-			}
-			a.appendLog("info", "geodata copied from application directory: "+candidate)
-			return nil
-		}
+	if _, err := io.Copy(output, input); err != nil {
+		_ = output.Close()
+		_ = input.Close()
+		_ = os.Remove(tempPath)
+		return err
 	}
-	return os.ErrNotExist
+	if err := output.Close(); err != nil {
+		_ = input.Close()
+		_ = os.Remove(tempPath)
+		return err
+	}
+	if err := input.Close(); err != nil {
+		_ = os.Remove(tempPath)
+		return err
+	}
+	if err := os.Rename(tempPath, target); err != nil {
+		_ = os.Remove(tempPath)
+		return err
+	}
+	// Best-effort remove source after cross-volume copy completes.
+	_ = os.Remove(source)
+	return nil
 }
 
 func (a *App) downloadGeodataFile(file geodataFile, target string) error {

@@ -213,6 +213,7 @@ type RuntimeState struct {
 	StartedAt              int64           `json:"startedAt"`
 	DataDir                string          `json:"dataDir"`
 	ActiveProfile          string          `json:"activeProfile"`
+	ActiveProfileID        string          `json:"activeProfileId"`
 	Profiles               []Profile       `json:"profiles"`
 	Settings               Settings        `json:"settings"`
 	Traffic                TrafficSnapshot `json:"traffic"`
@@ -314,6 +315,7 @@ type ProxyNodeConfig struct {
 	Network    string `json:"network,omitempty"`
 	WSHost     string `json:"wsHost,omitempty"`
 	WSPath     string `json:"wsPath,omitempty"`
+	TLS        bool   `json:"tls,omitempty"`
 	SNI        string `json:"sni,omitempty"`
 	SkipVerify bool   `json:"skipVerify,omitempty"`
 	UDP        bool   `json:"udp,omitempty"`
@@ -375,7 +377,7 @@ func SyncStartupServiceFromStoredSettingsIfElevated() error {
 	}
 	helperMissing := startupServiceExecutableMissing(dataDir)
 	_, updateAvailable := startupServiceBuildStatus(dataDir, settings)
-	registered := startupServiceRegistered()
+	registered := startupServiceRegistered() && coreServiceRegistered()
 	if registered && !updateAvailable && !helperMissing {
 		return nil
 	}
@@ -406,7 +408,10 @@ func (a *App) Startup(ctx context.Context) {
 			a.appendLog("error", "geodata download failed: "+err.Error())
 		}
 	}()
-	if startCoreService || a.store.Settings.AutoStartCore {
+	if a.attachRunningServiceCore() {
+		a.appendLog("info", "attached to already running resident service core")
+		a.updateTrayMenuState()
+	} else if startCoreService || a.store.Settings.AutoStartCore {
 		go func() {
 			time.Sleep(300 * time.Millisecond)
 			if err := a.StartCore(); err != nil {
@@ -453,9 +458,10 @@ func (a *App) syncStartupServiceIfElevated() {
 	if !settings.AutoStartService || !isProcessElevated() {
 		return
 	}
+	helperMissing := startupServiceExecutableMissing(dataDir)
 	installedNumber, updateAvailable := startupServiceBuildStatus(dataDir, settings)
-	registered := startupServiceRegistered()
-	if registered && !updateAvailable {
+	registered := startupServiceRegistered() && coreServiceRegistered()
+	if registered && !updateAvailable && !helperMissing {
 		return
 	}
 	if updateAvailable {
@@ -470,12 +476,69 @@ func (a *App) syncStartupServiceIfElevated() {
 	a.appendLog("info", "service startup auto sync applied")
 }
 
+func (a *App) UpdateStartupService() error {
+	a.mu.Lock()
+	settings := a.store.Settings
+	dataDir := a.dataDir
+	a.mu.Unlock()
+	if appHasEmbeddedCore() {
+		return nil
+	}
+	if !isProcessElevated() {
+		if err := relaunchAsAdministratorWithArgs(nil); err != nil {
+			return err
+		}
+		go func() {
+			time.Sleep(150 * time.Millisecond)
+			a.quitApplication()
+		}()
+		return nil
+	}
+	if settings.AutoStartService {
+		if err := setServiceAutoStart(dataDir, settings, true); err != nil {
+			return err
+		}
+	} else {
+		if err := syncStartupServiceExecutable(dataDir); err != nil {
+			return err
+		}
+	}
+	a.emitStateChanged()
+	return nil
+}
+
+func (a *App) attachRunningServiceCore() bool {
+	a.mu.Lock()
+	settings := a.store.Settings
+	a.mu.Unlock()
+	if !corePersistsOnAppExit(settings) {
+		return false
+	}
+	if !coreAPIIsReachable(settings.ApiBase, settings.Secret) {
+		return false
+	}
+	a.mu.Lock()
+	if coreRunsAsRegisteredWindowsService(settings) {
+		a.serviceCoreRunning = true
+	} else {
+		a.embeddedCoreRunning = true
+	}
+	if a.startedAt == 0 {
+		a.startedAt = time.Now().Unix()
+	}
+	a.mu.Unlock()
+	a.startMihomoAPILogSubscription(settings)
+	return true
+}
+
 func (a *App) Shutdown(ctx context.Context) {
 	a.mu.Lock()
 	settings := a.store.Settings
 	a.mu.Unlock()
-	if !coreRunsAsRegisteredWindowsService(settings) {
+	if !corePersistsOnAppExit(settings) {
 		_ = a.StopCore()
+	} else {
+		a.stopMihomoAPILogSubscription()
 	}
 	quitTray()
 }
@@ -526,7 +589,17 @@ func (a *App) RelaunchAsAdministrator() error {
 	if err := relaunchAsAdministrator(); err != nil {
 		return err
 	}
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		a.quitApplication()
+	}()
 	return nil
+}
+
+func (a *App) emitStateChanged() {
+	if a.ctx != nil {
+		wailsruntime.EventsEmit(a.ctx, "pulse:state-changed")
+	}
 }
 
 func (a *App) ShowWindow() {
@@ -870,6 +943,10 @@ func (a *App) GetSnapshot() RuntimeState {
 	settings := a.store.Settings
 	profiles := append([]Profile(nil), a.store.Profiles...)
 	active := a.activeProfileNameLocked()
+	activeProfileID := ""
+	if p, ok := a.activeProfileLocked(); ok {
+		activeProfileID = p.ID
+	}
 	running := a.coreRunningLocked()
 	startedAt := a.startedAt
 	logs := a.recentLogsLocked(80)
@@ -897,6 +974,7 @@ func (a *App) GetSnapshot() RuntimeState {
 		StartedAt:              startedAt,
 		DataDir:                dataDir,
 		ActiveProfile:          active,
+		ActiveProfileID:        activeProfileID,
 		Profiles:               profiles,
 		Settings:               settings,
 		Traffic:                traffic,
@@ -969,8 +1047,17 @@ func (a *App) SaveSettings(settings Settings) error {
 			}
 			if relaunchErr := relaunchAsAdministratorWithArgs(nil); relaunchErr == nil {
 				a.appendLog("info", "save settings service startup requires admin, requesting UAC")
+				go func() {
+					time.Sleep(150 * time.Millisecond)
+					a.quitApplication()
+				}()
 				return nil
 			} else {
+				// Roll back store.json so a cancelled UAC prompt does not leave AutoStartService enabled.
+				a.mu.Lock()
+				a.store.Settings = previous
+				_ = a.saveStoreLocked()
+				a.mu.Unlock()
 				a.appendLog("error", "save settings service startup UAC request failed: "+relaunchErr.Error())
 				return errors.New("注册服务需要管理员权限，请允许 UAC 提示")
 			}
@@ -1356,14 +1443,19 @@ func (a *App) SetActiveProfile(profileID string) error {
 	if err != nil {
 		return err
 	}
-	a.updateTrayMenuState()
+	a.emitStateChanged()
 	if running {
 		if err := a.reloadActiveRuntimeConfig(); err != nil {
 			a.appendLog("warn", "reload profile config failed, restarting core: "+err.Error())
-			return a.RestartCore()
+			if restartErr := a.RestartCore(); restartErr != nil {
+				return restartErr
+			}
+		} else {
+			a.appendLog("info", "profile config reloaded without core restart")
 		}
-		a.appendLog("info", "profile config reloaded without core restart")
 	}
+	go a.updateTrayMenuState()
+	a.emitStateChanged()
 	return nil
 }
 
@@ -1949,13 +2041,68 @@ func (a *App) UpdateProvider(name string) error {
 	return a.apiRequest(http.MethodPut, "/providers/proxies/"+url.PathEscape(name), nil, nil)
 }
 
-func (a *App) AddProxyNode(profileID string, node ProxyNodeConfig) error {
+func normalizeProxyNodeConfig(node ProxyNodeConfig) (ProxyNodeConfig, error) {
 	node.Name = strings.TrimSpace(node.Name)
-	node.Type = strings.TrimSpace(node.Type)
+	node.Type = strings.ToLower(strings.TrimSpace(node.Type))
 	node.Server = strings.TrimSpace(node.Server)
-	if node.Name == "" || node.Type == "" || node.Server == "" || node.Port <= 0 {
-		return errors.New("proxy node requires name, type, server, and port")
+	node.Password = strings.TrimSpace(node.Password)
+	node.Cipher = strings.TrimSpace(node.Cipher)
+	node.UUID = strings.TrimSpace(node.UUID)
+	node.Username = strings.TrimSpace(node.Username)
+	node.Network = strings.ToLower(strings.TrimSpace(node.Network))
+	node.WSHost = strings.TrimSpace(node.WSHost)
+	node.WSPath = strings.TrimSpace(node.WSPath)
+	node.SNI = strings.TrimSpace(node.SNI)
+	if node.Name == "" || node.Type == "" || node.Server == "" || node.Port <= 0 || node.Port > 65535 {
+		return ProxyNodeConfig{}, errors.New("proxy node requires name, type, server, and valid port")
 	}
+	switch node.Type {
+	case "ss":
+		if node.Cipher == "" || strings.EqualFold(node.Cipher, "auto") {
+			node.Cipher = "aes-256-gcm"
+		}
+		if node.Password == "" {
+			return ProxyNodeConfig{}, errors.New("shadowsocks node requires password")
+		}
+	case "vmess":
+		if node.UUID == "" {
+			return ProxyNodeConfig{}, errors.New("vmess node requires uuid")
+		}
+		if node.Cipher == "" {
+			node.Cipher = "auto"
+		}
+		if node.AlterID < 0 {
+			node.AlterID = 0
+		}
+	case "vless":
+		if node.UUID == "" {
+			return ProxyNodeConfig{}, errors.New("vless node requires uuid")
+		}
+	case "trojan", "hysteria2":
+		if node.Password == "" {
+			return ProxyNodeConfig{}, fmt.Errorf("%s node requires password", node.Type)
+		}
+	case "tuic":
+		if node.UUID == "" || node.Password == "" {
+			return ProxyNodeConfig{}, errors.New("tuic node requires uuid and password")
+		}
+	case "socks5", "http":
+		// username and password are optional
+	default:
+		return ProxyNodeConfig{}, fmt.Errorf("unsupported proxy protocol: %s", node.Type)
+	}
+	if node.Network == "" && (node.WSHost != "" || node.WSPath != "") {
+		node.Network = "ws"
+	}
+	return node, nil
+}
+
+func (a *App) AddProxyNode(profileID string, node ProxyNodeConfig) error {
+	normalized, err := normalizeProxyNodeConfig(node)
+	if err != nil {
+		return err
+	}
+	node = normalized
 	a.mu.Lock()
 	_, ok := a.profileByIDLocked(profileID)
 	running := a.coreRunningLocked()
@@ -1973,14 +2120,23 @@ func (a *App) AddProxyNode(profileID string, node ProxyNodeConfig) error {
 			return fmt.Errorf("proxy node %q already exists", node.Name)
 		}
 	}
+	if existingNames, err := a.GetProfileProxyNames(profileID); err == nil {
+		for _, name := range existingNames {
+			if name == node.Name {
+				return fmt.Errorf("proxy node %q already exists in profile", node.Name)
+			}
+		}
+	}
+	previous := entry
 	entry.Nodes = append(entry.Nodes, node)
 	if err := a.writeCustomNodes(profileID, entry); err != nil {
 		return fmt.Errorf("write custom nodes: %w", err)
 	}
 	if running && activeProfileID == profileID {
 		if err := a.reloadActiveRuntimeConfig(); err != nil {
-			a.appendLog("warn", "reload after adding proxy node failed, restarting core: "+err.Error())
-			return a.RestartCore()
+			a.appendLog("warn", "reload after adding proxy node failed: "+err.Error())
+			_ = a.writeCustomNodes(profileID, previous)
+			return fmt.Errorf("apply proxy node failed: %w", err)
 		}
 	}
 	a.appendLog("info", "custom proxy node added: "+node.Name)
@@ -2013,10 +2169,19 @@ func (a *App) RemoveProxyNode(profileID string, nodeName string) error {
 		}
 		filtered = append(filtered, n)
 	}
+	filteredChains := make([]RelayChainConfig, 0, len(entry.RelayChains))
+	for _, c := range entry.RelayChains {
+		if c.Name == nodeName || c.Name+"-chain" == nodeName || c.Node1 == nodeName || c.Node2 == nodeName {
+			found = true
+			continue
+		}
+		filteredChains = append(filteredChains, c)
+	}
 	if !found {
 		return fmt.Errorf("node %q is not a custom node and cannot be removed", nodeName)
 	}
 	entry.Nodes = filtered
+	entry.RelayChains = filteredChains
 	if err := a.writeCustomNodes(profileID, entry); err != nil {
 		return fmt.Errorf("write custom nodes: %w", err)
 	}
@@ -2057,14 +2222,16 @@ func (a *App) AddRelayGroup(profileID string, config RelayChainConfig) error {
 			return fmt.Errorf("relay chain %q already exists", config.Name)
 		}
 	}
+	previous := entry
 	entry.RelayChains = append(entry.RelayChains, config)
 	if err := a.writeCustomNodes(profileID, entry); err != nil {
 		return fmt.Errorf("write custom nodes: %w", err)
 	}
 	if running && activeProfileID == profileID {
 		if err := a.reloadActiveRuntimeConfig(); err != nil {
-			a.appendLog("warn", "reload after adding relay group failed, restarting core: "+err.Error())
-			return a.RestartCore()
+			a.appendLog("warn", "reload after adding relay group failed: "+err.Error())
+			_ = a.writeCustomNodes(profileID, previous)
+			return fmt.Errorf("apply relay chain failed: %w", err)
 		}
 	}
 	a.appendLog("info", "relay chain group added: "+config.Name)
@@ -2091,21 +2258,27 @@ func (a *App) GetProfileProxyNames(profileID string) ([]string, error) {
 		return nil, nil
 	}
 	proxies := yamlMappingValue(root, "proxies")
+	seen := make(map[string]bool)
 	names := make([]string, 0)
+	addName := func(name string) {
+		name = strings.TrimSpace(name)
+		if name == "" || seen[name] {
+			return
+		}
+		seen[name] = true
+		names = append(names, name)
+	}
 	if proxies != nil && proxies.Kind == yaml.SequenceNode {
 		for _, item := range proxies.Content {
 			if item.Kind != yaml.MappingNode {
 				continue
 			}
-			name := strings.TrimSpace(yamlScalarString(yamlMappingValue(item, "name")))
-			if name != "" {
-				names = append(names, name)
-			}
+			addName(yamlScalarString(yamlMappingValue(item, "name")))
 		}
 	}
 	entry, _ := a.readCustomNodes(profileID)
 	for _, n := range entry.Nodes {
-		names = append(names, n.Name)
+		addName(n.Name)
 	}
 	return names, nil
 }
@@ -2126,50 +2299,206 @@ func yamlFindOrCreateSequence(mapping *yaml.Node, key string) *yaml.Node {
 }
 
 func proxyNodeConfigToYAML(config ProxyNodeConfig) *yaml.Node {
+	if normalized, err := normalizeProxyNodeConfig(config); err == nil {
+		config = normalized
+	} else {
+		config.Type = strings.ToLower(strings.TrimSpace(config.Type))
+	}
 	node := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
 	setYAMLScalar(node, "name", config.Name)
 	setYAMLScalar(node, "type", config.Type)
 	setYAMLScalar(node, "server", config.Server)
 	setYAMLScalar(node, "port", config.Port)
-	if config.Password != "" {
-		setYAMLScalar(node, "password", config.Password)
+
+	appendTransportOpts := func() {
+		network := strings.ToLower(strings.TrimSpace(config.Network))
+		if network != "" && network != "tcp" {
+			setYAMLScalar(node, "network", network)
+		}
+		switch network {
+		case "ws":
+			if config.WSHost != "" || config.WSPath != "" {
+				wsOpts := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+				if config.WSPath != "" {
+					setYAMLScalar(wsOpts, "path", config.WSPath)
+				}
+				if config.WSHost != "" {
+					headers := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+					setYAMLScalar(headers, "Host", config.WSHost)
+					setYAMLNode(wsOpts, "headers", headers)
+				}
+				setYAMLNode(node, "ws-opts", wsOpts)
+			}
+		case "grpc":
+			if config.WSPath != "" {
+				grpcOpts := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+				setYAMLScalar(grpcOpts, "grpc-service-name", config.WSPath)
+				setYAMLNode(node, "grpc-opts", grpcOpts)
+			}
+		case "h2":
+			if config.WSHost != "" || config.WSPath != "" {
+				h2Opts := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+				if config.WSHost != "" {
+					setYAMLStringSequence(h2Opts, "host", []string{config.WSHost})
+				}
+				if config.WSPath != "" {
+					setYAMLScalar(h2Opts, "path", config.WSPath)
+				}
+				setYAMLNode(node, "h2-opts", h2Opts)
+			}
+		}
 	}
-	if config.Cipher != "" {
-		setYAMLScalar(node, "cipher", config.Cipher)
-	}
-	if config.UUID != "" {
-		setYAMLScalar(node, "uuid", config.UUID)
-	}
-	if config.AlterID > 0 {
+
+	switch config.Type {
+	case "ss":
+		cipher := config.Cipher
+		if cipher == "" || strings.EqualFold(cipher, "auto") {
+			cipher = "aes-256-gcm"
+		}
+		setYAMLScalar(node, "cipher", cipher)
+		if config.Password != "" {
+			setYAMLScalar(node, "password", config.Password)
+		}
+		if config.UDP {
+			setYAMLScalar(node, "udp", true)
+		}
+	case "vmess":
+		if config.UUID != "" {
+			setYAMLScalar(node, "uuid", config.UUID)
+		}
 		setYAMLScalar(node, "alterId", config.AlterID)
-	}
-	if config.Username != "" {
-		setYAMLScalar(node, "username", config.Username)
-	}
-	if config.Network != "" && config.Network != "tcp" {
-		setYAMLScalar(node, "network", config.Network)
-	}
-	if config.WSHost != "" || config.WSPath != "" {
-		wsOpts := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
-		if config.WSHost != "" {
-			setYAMLScalar(wsOpts, "host", config.WSHost)
+		cipher := config.Cipher
+		if cipher == "" {
+			cipher = "auto"
 		}
-		if config.WSPath != "" {
-			setYAMLScalar(wsOpts, "path", config.WSPath)
+		setYAMLScalar(node, "cipher", cipher)
+		if config.TLS || config.SNI != "" {
+			setYAMLScalar(node, "tls", true)
 		}
-		headers := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
-		setYAMLScalar(headers, "Host", config.WSHost)
-		setYAMLNode(wsOpts, "headers", headers)
-		setYAMLNode(node, "ws-opts", wsOpts)
-	}
-	if config.SNI != "" {
-		setYAMLScalar(node, "sni", config.SNI)
-	}
-	if config.SkipVerify {
-		setYAMLScalar(node, "skip-cert-verify", true)
-	}
-	if config.UDP {
-		setYAMLScalar(node, "udp", true)
+		if config.SNI != "" {
+			setYAMLScalar(node, "servername", config.SNI)
+		}
+		if config.SkipVerify {
+			setYAMLScalar(node, "skip-cert-verify", true)
+		}
+		appendTransportOpts()
+		if config.UDP {
+			setYAMLScalar(node, "udp", true)
+		}
+	case "vless":
+		if config.UUID != "" {
+			setYAMLScalar(node, "uuid", config.UUID)
+		}
+		if config.TLS || config.SNI != "" {
+			setYAMLScalar(node, "tls", true)
+		}
+		if config.SNI != "" {
+			setYAMLScalar(node, "servername", config.SNI)
+		}
+		if config.SkipVerify {
+			setYAMLScalar(node, "skip-cert-verify", true)
+		}
+		appendTransportOpts()
+		if config.UDP {
+			setYAMLScalar(node, "udp", true)
+		}
+	case "trojan":
+		if config.Password != "" {
+			setYAMLScalar(node, "password", config.Password)
+		}
+		if config.SNI != "" {
+			setYAMLScalar(node, "sni", config.SNI)
+		}
+		if config.SkipVerify {
+			setYAMLScalar(node, "skip-cert-verify", true)
+		}
+		appendTransportOpts()
+		if config.UDP {
+			setYAMLScalar(node, "udp", true)
+		}
+	case "socks5":
+		if config.Username != "" {
+			setYAMLScalar(node, "username", config.Username)
+		}
+		if config.Password != "" {
+			setYAMLScalar(node, "password", config.Password)
+		}
+		if config.TLS {
+			setYAMLScalar(node, "tls", true)
+		}
+		if config.SkipVerify {
+			setYAMLScalar(node, "skip-cert-verify", true)
+		}
+		if config.UDP {
+			setYAMLScalar(node, "udp", true)
+		}
+	case "http":
+		if config.Username != "" {
+			setYAMLScalar(node, "username", config.Username)
+		}
+		if config.Password != "" {
+			setYAMLScalar(node, "password", config.Password)
+		}
+		if config.TLS || config.SNI != "" {
+			setYAMLScalar(node, "tls", true)
+		}
+		if config.SNI != "" {
+			setYAMLScalar(node, "sni", config.SNI)
+		}
+		if config.SkipVerify {
+			setYAMLScalar(node, "skip-cert-verify", true)
+		}
+	case "hysteria2":
+		if config.Password != "" {
+			setYAMLScalar(node, "password", config.Password)
+		}
+		if config.SNI != "" {
+			setYAMLScalar(node, "sni", config.SNI)
+		}
+		if config.SkipVerify {
+			setYAMLScalar(node, "skip-cert-verify", true)
+		}
+		if config.UDP {
+			setYAMLScalar(node, "udp", true)
+		}
+	case "tuic":
+		if config.UUID != "" {
+			setYAMLScalar(node, "uuid", config.UUID)
+		}
+		if config.Password != "" {
+			setYAMLScalar(node, "password", config.Password)
+		}
+		if config.SNI != "" {
+			setYAMLScalar(node, "sni", config.SNI)
+		}
+		if config.SkipVerify {
+			setYAMLScalar(node, "skip-cert-verify", true)
+		}
+		if config.UDP {
+			setYAMLScalar(node, "udp", true)
+		}
+	default:
+		if config.Password != "" {
+			setYAMLScalar(node, "password", config.Password)
+		}
+		if config.Cipher != "" {
+			setYAMLScalar(node, "cipher", config.Cipher)
+		}
+		if config.UUID != "" {
+			setYAMLScalar(node, "uuid", config.UUID)
+		}
+		if config.Username != "" {
+			setYAMLScalar(node, "username", config.Username)
+		}
+		if config.SNI != "" {
+			setYAMLScalar(node, "sni", config.SNI)
+		}
+		if config.SkipVerify {
+			setYAMLScalar(node, "skip-cert-verify", true)
+		}
+		if config.UDP {
+			setYAMLScalar(node, "udp", true)
+		}
 	}
 	return node
 }
@@ -2792,9 +3121,12 @@ func (a *App) activeCustomNodeNamesLocked() []string {
 	if err != nil {
 		return nil
 	}
-	names := make([]string, len(entry.Nodes))
-	for i, n := range entry.Nodes {
-		names[i] = n.Name
+	names := make([]string, 0, len(entry.Nodes)+len(entry.RelayChains)*2)
+	for _, n := range entry.Nodes {
+		names = append(names, n.Name)
+	}
+	for _, c := range entry.RelayChains {
+		names = append(names, c.Name, c.Name+"-chain")
 	}
 	return names
 }
@@ -2880,6 +3212,14 @@ func coreRunsAsRegisteredWindowsService(settings Settings) bool {
 	return goruntime.GOOS == "windows" &&
 		!appHasEmbeddedCore() &&
 		(settings.CoreMode == "service" || (settings.CoreMode == "embedded" && settings.AutoStartService))
+}
+
+// corePersistsOnAppExit reports whether the mihomo core runs in an out-of-process
+// resident Windows service/helper that must remain running when the Pulse GUI exits.
+func corePersistsOnAppExit(settings Settings) bool {
+	return goruntime.GOOS == "windows" &&
+		!appHasEmbeddedCore() &&
+		settings.CoreMode != "custom"
 }
 
 func (a *App) resolveCorePath(corePath string) (string, error) {
@@ -3004,20 +3344,32 @@ func mergeRuntimeConfig(content []byte, settings Settings, controller string, cu
 // mergeCustomNodesIntoYAML injects custom proxy nodes and relay chains into the YAML config.
 // Custom nodes are added to the proxies list and grouped under a "Custom" proxy group.
 // Each relay chain creates a chain proxy (copy of node2 with dialer-proxy=node1) and its own select group.
+// Custom nodes and chain proxies are also appended to existing select proxy groups so they can be
+// selected directly in Rule/Global mode.
 func mergeCustomNodesIntoYAML(root *yaml.Node, entry CustomNodeEntry) {
 	if len(entry.Nodes) == 0 && len(entry.RelayChains) == 0 {
 		return
 	}
 
 	proxies := yamlFindOrCreateSequence(root, "proxies")
+	groups := yamlFindOrCreateSequence(root, "proxy-groups")
 
-	// Collect all existing proxy names for chain validation
-	existingNames := make(map[string]bool)
+	// Collect all existing proxy and group names for deduplication and chain validation
+	existingProxyNames := make(map[string]bool)
 	for _, item := range proxies.Content {
 		if item.Kind == yaml.MappingNode {
-			name := yamlScalarString(yamlMappingValue(item, "name"))
+			name := strings.TrimSpace(yamlScalarString(yamlMappingValue(item, "name")))
 			if name != "" {
-				existingNames[name] = true
+				existingProxyNames[name] = true
+			}
+		}
+	}
+	existingGroupNames := make(map[string]bool)
+	for _, g := range groups.Content {
+		if g.Kind == yaml.MappingNode {
+			gname := strings.TrimSpace(yamlScalarString(yamlMappingValue(g, "name")))
+			if gname != "" {
+				existingGroupNames[gname] = true
 			}
 		}
 	}
@@ -3025,22 +3377,37 @@ func mergeCustomNodesIntoYAML(root *yaml.Node, entry CustomNodeEntry) {
 	// Add custom nodes
 	customNames := make([]string, 0, len(entry.Nodes))
 	for _, node := range entry.Nodes {
-		existingNames[node.Name] = true
-		customNames = append(customNames, node.Name)
+		name := strings.TrimSpace(node.Name)
+		if name == "" {
+			continue
+		}
+		customNames = append(customNames, name)
+		if existingProxyNames[name] {
+			continue
+		}
+		existingProxyNames[name] = true
 		proxies.Content = append(proxies.Content, proxyNodeConfigToYAML(node))
 	}
 
 	// Add relay chains: copy of node2 with dialer-proxy pointing to node1
+	chainNames := make([]string, 0, len(entry.RelayChains))
+	chainGroupNameSet := make(map[string]bool, len(entry.RelayChains))
 	for _, chain := range entry.RelayChains {
+		if chain.Name == "" || chain.Node1 == "" || chain.Node2 == "" || chain.Node1 == chain.Node2 {
+			continue
+		}
+		// Ensure node1 exists as either a proxy or a proxy group
+		if !existingProxyNames[chain.Node1] && !existingGroupNames[chain.Node1] {
+			continue
+		}
 		chainProxyName := chain.Name + "-chain"
 		// Find node2 config in proxies (either subscription or custom)
 		var node2Config *yaml.Node
 		for _, item := range proxies.Content {
 			if item.Kind == yaml.MappingNode {
-				name := yamlScalarString(yamlMappingValue(item, "name"))
+				name := strings.TrimSpace(yamlScalarString(yamlMappingValue(item, "name")))
 				if name == chain.Node2 {
-					copyNode := *item
-					node2Config = &copyNode
+					node2Config = item
 					break
 				}
 			}
@@ -3048,27 +3415,67 @@ func mergeCustomNodesIntoYAML(root *yaml.Node, entry CustomNodeEntry) {
 		if node2Config == nil {
 			continue
 		}
-		chainProxy := deepCopyYAMLNode(node2Config)
-		setYAMLScalar(chainProxy, "name", chainProxyName)
-		setYAMLScalar(chainProxy, "dialer-proxy", chain.Node1)
-		proxies.Content = append(proxies.Content, chainProxy)
+		if !existingProxyNames[chainProxyName] {
+			chainProxy := deepCopyYAMLNode(node2Config)
+			setYAMLScalar(chainProxy, "name", chainProxyName)
+			setYAMLScalar(chainProxy, "dialer-proxy", chain.Node1)
+			proxies.Content = append(proxies.Content, chainProxy)
+			existingProxyNames[chainProxyName] = true
+		}
+		chainNames = append(chainNames, chainProxyName)
+		chainGroupNameSet[chain.Name] = true
 
-		// Create a select group for this chain
-		groups := yamlFindOrCreateSequence(root, "proxy-groups")
-		chainGroup := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
-		setYAMLScalar(chainGroup, "name", chain.Name)
-		setYAMLScalar(chainGroup, "type", "select")
-		groupProxies := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
-		groupProxies.Content = append(groupProxies.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: chainProxyName})
-		chainGroup.Content = append(chainGroup.Content,
-			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "proxies"}, groupProxies,
-		)
-		groups.Content = append(groups.Content, chainGroup)
+		// Create a select group for this chain if it does not already exist
+		if !existingGroupNames[chain.Name] {
+			chainGroup := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+			setYAMLScalar(chainGroup, "name", chain.Name)
+			setYAMLScalar(chainGroup, "type", "select")
+			groupProxies := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+			groupProxies.Content = append(groupProxies.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: chainProxyName})
+			chainGroup.Content = append(chainGroup.Content,
+				&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "proxies"}, groupProxies,
+			)
+			groups.Content = append(groups.Content, chainGroup)
+			existingGroupNames[chain.Name] = true
+		}
+	}
+
+	// Append custom nodes and relay chain proxies into existing select proxy groups
+	// so users can route traffic through them directly without manually editing rules.
+	injectableNames := make([]string, 0, len(chainNames)+len(customNames))
+	injectableNames = append(injectableNames, chainNames...)
+	injectableNames = append(injectableNames, customNames...)
+	if len(injectableNames) > 0 {
+		for _, g := range groups.Content {
+			if g.Kind != yaml.MappingNode {
+				continue
+			}
+			gname := strings.TrimSpace(yamlScalarString(yamlMappingValue(g, "name")))
+			gtype := strings.ToLower(strings.TrimSpace(yamlScalarString(yamlMappingValue(g, "type"))))
+			if gtype != "select" || gname == "Custom" || chainGroupNameSet[gname] {
+				continue
+			}
+			groupProxies := yamlMappingValue(g, "proxies")
+			if groupProxies == nil || groupProxies.Kind != yaml.SequenceNode {
+				continue
+			}
+			inGroup := make(map[string]bool, len(groupProxies.Content))
+			for _, item := range groupProxies.Content {
+				if item.Kind == yaml.ScalarNode {
+					inGroup[strings.TrimSpace(item.Value)] = true
+				}
+			}
+			for _, name := range injectableNames {
+				if !inGroup[name] {
+					groupProxies.Content = append(groupProxies.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: name})
+					inGroup[name] = true
+				}
+			}
+		}
 	}
 
 	// Add/update "Custom" proxy group with all custom node names
 	if len(customNames) > 0 {
-		groups := yamlFindOrCreateSequence(root, "proxy-groups")
 		// Look for existing "Custom" group
 		var customGroup *yaml.Node
 		for _, g := range groups.Content {

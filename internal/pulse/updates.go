@@ -17,6 +17,7 @@ import (
 	goruntime "runtime"
 	"strconv"
 	"strings"
+	"time"
 
 	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
@@ -166,6 +167,7 @@ func (a *App) downloadReleaseAssetViaProxy(source string, tempPath string) error
 	settings := a.store.Settings
 	a.mu.Unlock()
 	client := subscriptionProxyClient(settings)
+	client.Timeout = 5 * time.Minute
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
@@ -204,24 +206,84 @@ func finalizeDownloadedAsset(tempPath string, target string) error {
 }
 
 func (a *App) scheduleWindowsExecutableReplace(downloaded string, executable string) error {
-	scriptPath := filepath.Join(a.dataDir, "updates", "apply-update.ps1")
-	script := fmt.Sprintf(`$ErrorActionPreference = "Stop"
-$pidToWait = %d
-$source = %q
-$target = %q
-Wait-Process -Id $pidToWait -ErrorAction SilentlyContinue
-Copy-Item -LiteralPath $source -Destination $target -Force
-Start-Process -FilePath $target
-`, os.Getpid(), downloaded, executable)
+	updatesDir := filepath.Join(a.dataDir, "updates")
+	if err := os.MkdirAll(updatesDir, 0o755); err != nil {
+		return err
+	}
+	scriptPath := filepath.Join(updatesDir, "apply-update.ps1")
+	logPath := filepath.Join(updatesDir, "apply-update.log")
+	script := buildWindowsUpdateScript(os.Getpid(), downloaded, executable, logPath)
 	if err := os.WriteFile(scriptPath, []byte(script), 0o644); err != nil {
 		return err
 	}
-	cmd := exec.Command("powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", scriptPath)
+	psArgs := []string{"-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", scriptPath}
+	if !isProcessElevated() && !directoryWritable(filepath.Dir(executable)) {
+		params := fmt.Sprintf(`-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%s"`, strings.ReplaceAll(scriptPath, `"`, `\"`))
+		if err := launchElevatedProcess("powershell.exe", params, updatesDir, 0); err != nil {
+			return err
+		}
+		return a.quitForUpdate()
+	}
+	cmd := exec.Command("powershell.exe", psArgs...)
 	setCoreProcessOptions(cmd)
 	if err := cmd.Start(); err != nil {
 		return err
 	}
 	return a.quitForUpdate()
+}
+
+func buildWindowsUpdateScript(pid int, source, target, logPath string) string {
+	psQuote := func(value string) string {
+		return "'" + strings.ReplaceAll(value, "'", "''") + "'"
+	}
+	return fmt.Sprintf(`$ErrorActionPreference = "Stop"
+$pidToWait = %d
+$source = %s
+$target = %s
+$logPath = %s
+function Write-UpdateLog([string]$msg) {
+    try {
+        Add-Content -LiteralPath $logPath -Value ("{0} {1}" -f (Get-Date -Format "o"), $msg) -Encoding UTF8
+    } catch {}
+}
+Write-UpdateLog ("starting update pid={0} source={1} target={2}" -f $pidToWait, $source, $target)
+try {
+    Wait-Process -Id $pidToWait -Timeout 30 -ErrorAction SilentlyContinue
+} catch {}
+Start-Sleep -Milliseconds 300
+$copied = $false
+$lastError = $null
+for ($i = 0; $i -lt 30; $i++) {
+    try {
+        Copy-Item -LiteralPath $source -Destination $target -Force
+        $copied = $true
+        break
+    } catch {
+        $lastError = $_
+        Start-Sleep -Milliseconds 300
+    }
+}
+if (-not $copied) {
+    Write-UpdateLog ("copy failed: {0}" -f $lastError)
+    exit 1
+}
+Write-UpdateLog "copy succeeded, launching updated executable"
+Start-Process -FilePath $target -ArgumentList @('--start-visible') -WorkingDirectory (Split-Path -Parent $target)
+`, pid, psQuote(source), psQuote(target), psQuote(logPath))
+}
+
+func directoryWritable(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	probe, err := os.CreateTemp(dir, ".pulse-write-test-*")
+	if err != nil {
+		return false
+	}
+	name := probe.Name()
+	_ = probe.Close()
+	_ = os.Remove(name)
+	return true
 }
 
 func (a *App) scheduleUnixExecutableReplace(downloaded string, executable string) error {
@@ -251,6 +313,7 @@ func (a *App) quitForUpdate() error {
 	a.mu.Lock()
 	a.forceQuit = true
 	a.mu.Unlock()
+	quitTray()
 	if a.ctx != nil {
 		wailsruntime.Quit(a.ctx)
 	}

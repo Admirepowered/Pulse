@@ -22,6 +22,14 @@ func startupServiceRegistered() bool {
 	return false
 }
 
+func coreServiceRegistered() bool {
+	return false
+}
+
+func coreAPIIsReachable(apiBase, secret string) bool {
+	return false
+}
+
 func startupServiceExecutableMissing(dataDir string) bool {
 	return false
 }

@@ -72,11 +72,21 @@ func (a *App) reloadManagedRuntimeConfig(runtimeConfig string, settings Settings
 	if !serviceHelperHasEmbeddedCore() || settings.CoreMode == "custom" {
 		return false, nil
 	}
+	// Prefer synchronous HTTP API reload so errors surface immediately and UI refreshes promptly.
+	body := map[string]any{"path": runtimeConfig}
+	if err := a.apiRequest(http.MethodPut, "/configs?force=true", body, nil); err == nil {
+		a.appendLog("info", "managed core config reloaded via API")
+		return true, nil
+	} else if !strings.Contains(err.Error(), "returned 404") && !strings.Contains(err.Error(), "returned 405") {
+		return true, err
+	}
+	// Fallback for older service helpers running with embedMode=true.
 	signalPath := filepath.Join(a.dataDir, "pulse-core-reload.signal")
 	if err := os.WriteFile(signalPath, []byte(time.Now().Format(time.RFC3339Nano)), 0o644); err != nil {
 		return true, err
 	}
-	a.appendLog("info", "managed core config reload requested")
+	a.appendLog("info", "managed core config reload requested via signal")
+	time.Sleep(350 * time.Millisecond)
 	return true, nil
 }
 

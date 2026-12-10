@@ -18,31 +18,33 @@ import (
 	"golang.org/x/sys/windows/svc"
 )
 
-func runEmbeddedCore(config serviceConfig, requests <-chan svc.ChangeRequest) error {
+func runEmbeddedCore(config serviceConfig, requests <-chan svc.ChangeRequest) (bool, error) {
 	if strings.TrimSpace(config.DataDir) == "" {
-		return fmt.Errorf("missing dataDir in %s", defaultConfigFile)
+		return false, fmt.Errorf("missing dataDir in %s", defaultConfigFile)
 	}
 	if strings.TrimSpace(config.RuntimeConfig) == "" {
-		return fmt.Errorf("missing runtimeConfig in %s", defaultConfigFile)
+		return false, fmt.Errorf("missing runtimeConfig in %s", defaultConfigFile)
 	}
 	mihomoConstant.SetHomeDir(config.DataDir)
 	mihomoConstant.SetConfig(config.RuntimeConfig)
 	if err := mihomoConfig.Init(mihomoConstant.Path.HomeDir()); err != nil {
-		return err
+		return false, err
 	}
-	route.SetEmbedMode(true)
+	// Keep embedMode false so Pulse can synchronously reload configs (PUT /configs?force=true)
+	// and apply runtime settings (PATCH /configs) via the local authenticated controller API.
+	route.SetEmbedMode(false)
 	if err := applyEmbeddedCoreConfig(config); err != nil {
-		return err
+		return false, err
 	}
 	stopLogForwarder := startMihomoLogForwarder()
 	defer stopLogForwarder()
 
 	writeLog("embedded core started")
-	waitForEmbeddedCoreStop(config, requests)
+	serviceStop := waitForEmbeddedCoreStop(config, requests)
 	route.ReCreateServer(&route.Config{})
 	executor.Shutdown()
 	writeLog("embedded core stopped")
-	return nil
+	return serviceStop, nil
 }
 
 func applyEmbeddedCoreConfig(config serviceConfig) error {
@@ -72,13 +74,15 @@ func startMihomoLogForwarder() func() {
 	}
 }
 
-func waitForEmbeddedCoreStop(config serviceConfig, requests <-chan svc.ChangeRequest) {
+func waitForEmbeddedCoreStop(config serviceConfig, requests <-chan svc.ChangeRequest) bool {
 	stopMarker := signalModTime(config.StopSignal)
 	reloadMarker := signalModTime(config.ReloadSignal)
+	ticker := time.NewTicker(150 * time.Millisecond)
+	defer ticker.Stop()
 	for {
 		if signalModTime(config.StopSignal).After(stopMarker) {
 			writeLog("embedded core stop signal received")
-			return
+			return false
 		}
 		if nextReloadMarker := signalModTime(config.ReloadSignal); nextReloadMarker.After(reloadMarker) {
 			reloadMarker = nextReloadMarker
@@ -92,9 +96,29 @@ func waitForEmbeddedCoreStop(config serviceConfig, requests <-chan svc.ChangeReq
 		case request := <-requests:
 			if request.Cmd == svc.Stop || request.Cmd == svc.Shutdown {
 				writeLog("embedded core service stop received")
-				return
+				return true
 			}
-		case <-time.After(time.Second):
+		case <-ticker.C:
+		}
+	}
+}
+
+func waitForEmbeddedCoreStart(config serviceConfig, requests <-chan svc.ChangeRequest) bool {
+	startMarker := signalModTime(config.StartSignal)
+	ticker := time.NewTicker(150 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if signalModTime(config.StartSignal).After(startMarker) {
+			writeLog("embedded core start signal received")
+			return false
+		}
+		select {
+		case request := <-requests:
+			if request.Cmd == svc.Stop || request.Cmd == svc.Shutdown {
+				writeLog("embedded core service stop received while idle")
+				return true
+			}
+		case <-ticker.C:
 		}
 	}
 }

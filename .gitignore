@@ -12,7 +12,9 @@ internal/pulse/assets/PulseStartupService.exe
 /android/.gradle/
 /android/.kotlin/
 /android/local.properties
+/android/build/
 /android/app/build/
+/android/app/src/main/assets/geodata/
 /android/app/src/main/jniLibs/
 /android/native/build/
 

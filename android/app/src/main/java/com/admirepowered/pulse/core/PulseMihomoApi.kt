@@ -9,14 +9,19 @@ import com.admirepowered.pulse.ui.ProxyItem
 import com.admirepowered.pulse.ui.ProxyMode
 import com.admirepowered.pulse.ui.RuleItem
 import com.admirepowered.pulse.ui.TrafficSnapshot
-import java.net.SocketTimeoutException
 import java.net.HttpURLConnection
+import java.net.Proxy
+import java.net.SocketTimeoutException
 import java.net.URLEncoder
 import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.Executors
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import org.json.JSONObject
 
 data class MihomoConnectionSnapshot(
@@ -65,33 +70,60 @@ object PulseMihomoApi {
     fun selectProxy(id: String) {
         val parts = id.split("|", limit = 2)
         require(parts.size == 2) { "节点标识无效" }
-        val group = URLEncoder.encode(parts[0], Charsets.UTF_8.name())
+        val group = encodePathSegment(parts[0])
         val body = JSONObject().put("name", parts[1]).toString()
         request("PUT", "/proxies/$group", body)
     }
 
-    fun testProxyDelays(proxies: List<ProxyItem>, url: String = DEFAULT_DELAY_URL): Int {
+    fun testProxyDelays(
+        proxies: List<ProxyItem>,
+        url: String = DEFAULT_DELAY_URL,
+        onProgress: ((completed: Int, total: Int) -> Unit)? = null,
+    ): Int {
         val names = proxies
             .map { it.name }
             .filterNot { it in builtinProxyNames }
             .distinct()
-        var measured = 0
-        for (name in names) {
-            val proxy = URLEncoder.encode(name, Charsets.UTF_8.name())
-            val target = URLEncoder.encode(url, Charsets.UTF_8.name())
-            runCatching {
-                request("GET", "/proxies/$proxy/delay?timeout=3000&url=$target")
-                measured++
+        if (names.isEmpty()) return 0
+        val effectiveUrl = url.trim().ifBlank { DEFAULT_DELAY_URL }
+        val target = URLEncoder.encode(effectiveUrl, Charsets.UTF_8.name())
+        val measured = AtomicInteger(0)
+        val completed = AtomicInteger(0)
+        val total = names.size
+        val futures = names.map { name ->
+            delayTestExecutor.submit {
+                try {
+                    val proxy = encodePathSegment(name)
+                    runCatching {
+                        request(
+                            method = "GET",
+                            path = "/proxies/$proxy/delay?timeout=$DELAY_TIMEOUT_MS&url=$target",
+                            readTimeoutMs = DELAY_READ_TIMEOUT_MS,
+                        )
+                        measured.incrementAndGet()
+                    }
+                } finally {
+                    val done = completed.incrementAndGet()
+                    onProgress?.invoke(done, total)
+                }
             }
         }
-        return measured
+        futures.forEach { future ->
+            runCatching { future.get(DELAY_READ_TIMEOUT_MS + 3_000L, TimeUnit.MILLISECONDS) }
+        }
+        return measured.get()
     }
 
     fun testProxyDelay(proxy: ProxyItem, url: String = DEFAULT_DELAY_URL) {
         require(proxy.name !in builtinProxyNames) { "内置节点无需测速" }
-        val name = URLEncoder.encode(proxy.name, Charsets.UTF_8.name())
-        val target = URLEncoder.encode(url, Charsets.UTF_8.name())
-        request("GET", "/proxies/$name/delay?timeout=3000&url=$target")
+        val name = encodePathSegment(proxy.name)
+        val effectiveUrl = url.trim().ifBlank { DEFAULT_DELAY_URL }
+        val target = URLEncoder.encode(effectiveUrl, Charsets.UTF_8.name())
+        request(
+            method = "GET",
+            path = "/proxies/$name/delay?timeout=$DELAY_TIMEOUT_MS&url=$target",
+            readTimeoutMs = DELAY_READ_TIMEOUT_MS,
+        )
     }
 
     fun setMode(mode: ProxyMode) {
@@ -123,7 +155,7 @@ object PulseMihomoApi {
     }
 
     fun memory(): String {
-        val connection = URL("$BASE_URL/memory").openConnection() as HttpURLConnection
+        val connection = URL("$BASE_URL/memory").openConnection(Proxy.NO_PROXY) as HttpURLConnection
         connection.connectTimeout = 2_500
         connection.readTimeout = 3_500
         connection.requestMethod = "GET"
@@ -188,7 +220,7 @@ object PulseMihomoApi {
     }
 
     fun closeConnection(id: String) {
-        val encoded = URLEncoder.encode(id, Charsets.UTF_8.name())
+        val encoded = encodePathSegment(id)
         request("DELETE", "/connections/$encoded")
     }
 
@@ -214,7 +246,11 @@ object PulseMihomoApi {
     }
 
     fun providers(): List<ProviderItem> {
-        return proxyProviders() + ruleProviders()
+        val proxyFuture = apiExecutor.submit<List<ProviderItem>> { proxyProviders() }
+        val ruleFuture = apiExecutor.submit<List<ProviderItem>> { ruleProviders() }
+        val proxyRows = proxyFuture.get(8_000L, TimeUnit.MILLISECONDS)
+        val ruleRows = runCatching { ruleFuture.get(8_000L, TimeUnit.MILLISECONDS) }.getOrDefault(emptyList())
+        return proxyRows + ruleRows
     }
 
     private fun proxyProviders(): List<ProviderItem> {
@@ -259,7 +295,7 @@ object PulseMihomoApi {
     }
 
     fun updateProvider(name: String, kind: ProviderKind = ProviderKind.Proxy) {
-        val encoded = URLEncoder.encode(name, Charsets.UTF_8.name()).replace("+", "%20")
+        val encoded = encodePathSegment(name)
         val path = when (kind) {
             ProviderKind.Proxy -> "/providers/proxies/$encoded"
             ProviderKind.Rule -> "/providers/rules/$encoded"
@@ -268,33 +304,36 @@ object PulseMihomoApi {
     }
 
     fun traffic(): TrafficSnapshot {
-        val connection = URL("$BASE_URL/traffic").openConnection() as HttpURLConnection
+        val connection = URL("$BASE_URL/traffic").openConnection(Proxy.NO_PROXY) as HttpURLConnection
         connection.connectTimeout = 2_500
         connection.readTimeout = 5_000
         connection.requestMethod = "GET"
-        val code = connection.responseCode
-        if (code !in 200..299) {
-            val text = connection.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-            throw IllegalStateException("mihomo API GET /traffic 返回 $code: $text")
+        try {
+            val code = connection.responseCode
+            if (code !in 200..299) {
+                val text = connection.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                throw IllegalStateException("mihomo API GET /traffic 返回 $code: $text")
+            }
+            val line = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readLine() }
+            val json = JSONObject(line.orEmpty())
+            val downloadSpeed = json.optLong("down")
+            val uploadSpeed = json.optLong("up")
+            return TrafficSnapshot(
+                downloadTotal = formatBytes(json.optLong("downloadTotal")),
+                uploadTotal = formatBytes(json.optLong("uploadTotal")),
+                downloadSpeed = "${formatBytes(downloadSpeed)}/s",
+                uploadSpeed = "${formatBytes(uploadSpeed)}/s",
+                downloadSpeedBytes = downloadSpeed,
+                uploadSpeedBytes = uploadSpeed,
+            )
+        } finally {
+            connection.disconnect()
         }
-        val line = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readLine() }
-        connection.disconnect()
-        val json = JSONObject(line.orEmpty())
-        val downloadSpeed = json.optLong("down")
-        val uploadSpeed = json.optLong("up")
-        return TrafficSnapshot(
-            downloadTotal = formatBytes(json.optLong("downloadTotal")),
-            uploadTotal = formatBytes(json.optLong("uploadTotal")),
-            downloadSpeed = "${formatBytes(downloadSpeed)}/s",
-            uploadSpeed = "${formatBytes(uploadSpeed)}/s",
-            downloadSpeedBytes = downloadSpeed,
-            uploadSpeedBytes = uploadSpeed,
-        )
     }
 
     fun logs(level: String = "debug", limit: Int = 80): List<LogItem> {
         val encodedLevel = URLEncoder.encode(level, Charsets.UTF_8.name())
-        val connection = URL("$BASE_URL/logs?level=$encodedLevel").openConnection() as HttpURLConnection
+        val connection = URL("$BASE_URL/logs?level=$encodedLevel").openConnection(Proxy.NO_PROXY) as HttpURLConnection
         connection.connectTimeout = 2_500
         connection.readTimeout = 1_200
         connection.requestMethod = "GET"
@@ -339,8 +378,11 @@ object PulseMihomoApi {
     private fun delayFor(proxy: JSONObject?): Int? {
         val history = proxy?.optJSONArray("history") ?: return null
         if (history.length() == 0) return null
-        val delay = history.optJSONObject(history.length() - 1)?.optInt("delay", -1) ?: -1
-        return delay.takeIf { it >= 0 }
+        val entry = history.optJSONObject(history.length() - 1) ?: return null
+        if (!entry.has("delay")) return null
+        val delay = entry.optInt("delay", 0)
+        // Mihomo records delay=0 when a latency test times out or fails.
+        return if (delay > 0) delay else -1
     }
 
     private fun sourceAddress(metadata: JSONObject?): String {
@@ -400,24 +442,56 @@ object PulseMihomoApi {
         }
     }
 
-    private fun request(method: String, path: String, body: String? = null): String {
-        val connection = URL(BASE_URL + path).openConnection() as HttpURLConnection
-        connection.connectTimeout = 2_500
-        connection.readTimeout = 5_000
-        connection.requestMethod = method
-        connection.setRequestProperty("Content-Type", "application/json")
-        if (body != null) {
-            connection.doOutput = true
-            connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-        }
-        val code = connection.responseCode
-        val stream = if (code in 200..299) connection.inputStream else connection.errorStream
-        val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-        if (code !in 200..299) {
-            throw IllegalStateException("mihomo API $method $path 返回 $code: $text")
-        }
-        return text
+    private fun encodePathSegment(value: String): String {
+        return URLEncoder.encode(value, Charsets.UTF_8.name()).replace("+", "%20")
     }
 
-    private val builtinProxyNames = setOf("DIRECT", "REJECT", "REJECT-DROP", "PASS")
+    private fun request(
+        method: String,
+        path: String,
+        body: String? = null,
+        readTimeoutMs: Int = 5_000,
+    ): String {
+        val connection = URL(BASE_URL + path).openConnection(Proxy.NO_PROXY) as HttpURLConnection
+        try {
+            connection.connectTimeout = 2_500
+            connection.readTimeout = readTimeoutMs
+            connection.requestMethod = method
+            connection.setRequestProperty("Content-Type", "application/json")
+            if (body != null) {
+                connection.doOutput = true
+                connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            }
+            val code = connection.responseCode
+            val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            if (code !in 200..299) {
+                throw IllegalStateException("mihomo API $method $path 返回 $code: $text")
+            }
+            return text
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private const val DELAY_TIMEOUT_MS = 5_000
+    private const val DELAY_READ_TIMEOUT_MS = 8_000
+    private const val DELAY_TEST_CONCURRENCY = 12
+    private val builtinProxyNames = setOf("DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE")
+
+    private fun daemonThreadFactory(prefix: String): ThreadFactory {
+        val seq = AtomicInteger(1)
+        return ThreadFactory { runnable ->
+            Thread(runnable, "$prefix-${seq.getAndIncrement()}").apply { isDaemon = true }
+        }
+    }
+
+    private val delayTestExecutor = Executors.newFixedThreadPool(
+        DELAY_TEST_CONCURRENCY,
+        daemonThreadFactory("pulse-delay-test"),
+    )
+    private val apiExecutor = Executors.newFixedThreadPool(
+        4,
+        daemonThreadFactory("pulse-api"),
+    )
 }

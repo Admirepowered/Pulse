@@ -145,6 +145,8 @@ const zh = {
     wsHost: 'WS Host',
     wsPath: 'WS Path',
     sni: 'SNI',
+    tls: 'TLS',
+    grpcServiceName: 'gRPC Service Name',
     skipVerify: '跳过证书验证',
     udp: 'UDP',
     chainName: '链名称',
@@ -156,6 +158,7 @@ const zh = {
     chainCreated: '代理链已创建',
     selectProfileFirst: '请先选择一个配置',
     removeNode: '删除节点',
+    updateService: '更新服务',
 } as const;
 
 const en: Record<keyof typeof zh, string> = {
@@ -303,6 +306,8 @@ const en: Record<keyof typeof zh, string> = {
     wsHost: 'WS Host',
     wsPath: 'WS Path',
     sni: 'SNI',
+    tls: 'TLS',
+    grpcServiceName: 'gRPC Service Name',
     skipVerify: 'Skip Verify',
     udp: 'UDP',
     chainName: 'Chain Name',
@@ -314,6 +319,7 @@ const en: Record<keyof typeof zh, string> = {
     chainCreated: 'Chain created',
     selectProfileFirst: 'Select a profile first',
     removeNode: 'Remove Node',
+    updateService: 'Update Service',
 };
 
 export type I18nKey = keyof typeof zh;

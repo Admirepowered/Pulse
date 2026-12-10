@@ -106,7 +106,9 @@ export function ProfilesPage({
                     </div>
                     <div className="profileList">
                         {profiles.pageItems.map((profile) => {
-                            const active = profile.id === snapshot.activeProfile || profile.name === snapshot.activeProfile;
+                            const active = snapshot.activeProfileId
+                                ? profile.id === snapshot.activeProfileId
+                                : (profile.id === snapshot.activeProfile || profile.name === snapshot.activeProfile);
                             const status = updatingProfiles[profile.id];
                             return (
                                 <div

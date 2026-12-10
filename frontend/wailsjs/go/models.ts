@@ -539,9 +539,11 @@
 	    startedAt: number;
 	    dataDir: string;
 	    activeProfile: string;
+	    activeProfileId: string;
 	    profiles: Profile[];
 	    settings: Settings;
 	    traffic: TrafficSnapshot;
+	    customNodeNames: string[];
 	    recentLogs: LogLine[];
 	    geodata: GeodataStatus;
 
@@ -566,9 +568,11 @@
 	        this.startedAt = source["startedAt"];
 	        this.dataDir = source["dataDir"];
 	        this.activeProfile = source["activeProfile"];
+	        this.activeProfileId = source["activeProfileId"];
 	        this.profiles = this.convertValues(source["profiles"], Profile);
 	        this.settings = this.convertValues(source["settings"], Settings);
 	        this.traffic = this.convertValues(source["traffic"], TrafficSnapshot);
+	        this.customNodeNames = source["customNodeNames"];
 	        this.recentLogs = this.convertValues(source["recentLogs"], LogLine);
 	        this.geodata = this.convertValues(source["geodata"], GeodataStatus);
 	    }
@@ -609,6 +613,7 @@ export class ProxyNodeConfig {
     network: string;
     wsHost: string;
     wsPath: string;
+    tls: boolean;
     sni: string;
     skipVerify: boolean;
     udp: boolean;
@@ -631,6 +636,7 @@ export class ProxyNodeConfig {
         this.network = source["network"];
         this.wsHost = source["wsHost"];
         this.wsPath = source["wsPath"];
+        this.tls = source["tls"];
         this.sni = source["sni"];
         this.skipVerify = source["skipVerify"];
         this.udp = source["udp"];

@@ -368,7 +368,11 @@ private fun ProxyGroupItem.toClipboardText(): String {
 
 private fun ProxyItem.toClipboardText(): String {
     val selected = if (selected) "已选中" else "未选中"
-    val delay = delayMs?.let { "${it}ms" } ?: "未测速"
+    val delay = when {
+        delayMs == null -> "未测速"
+        delayMs <= 0 -> "超时"
+        else -> "${delayMs}ms"
+    }
     return "$name / $selected / $delay"
 }
 
@@ -414,7 +418,7 @@ private fun ProxySortMode.comparator(): Comparator<ProxyItem> {
 
 private fun ProxyItem.delaySortValue(): Int {
     val delay = delayMs ?: return Int.MAX_VALUE
-    return if (delay < 0) Int.MAX_VALUE - 1 else delay
+    return if (delay <= 0) Int.MAX_VALUE - 1 else delay
 }
 
 private fun ProxyFilter.matches(proxy: ProxyItem): Boolean {
@@ -429,7 +433,7 @@ private fun ProxyFilter.matches(proxy: ProxyItem): Boolean {
 
 private fun ProxyItem.isTimeout(): Boolean {
     val delay = delayMs ?: return false
-    return delay < 0 || delay >= 5_000
+    return delay <= 0 || delay >= 5_000
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -570,7 +574,11 @@ private fun ProxyGroupDrawer(
                                     ProxyNodeCell(
                                         name = proxy.name,
                                         selected = proxy.selected,
-                                        delayText = proxy.delayMs?.let { "${it}ms" } ?: "未测速",
+                                        delayText = when {
+                                            proxy.delayMs == null -> "未测速"
+                                            proxy.delayMs <= 0 -> "超时"
+                                            else -> "${proxy.delayMs}ms"
+                                        },
                                         measuring = measuringProxyId == proxy.id,
                                         testingDisabled = testingBusy,
                                         onSelect = { onProxySelect(proxy.id) },

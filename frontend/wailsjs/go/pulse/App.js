@@ -202,3 +202,8 @@ export function UpdateProfileWithProxy(arg1, arg2) {
 export function UpdateProvider(arg1) {
   return window['go']['pulse']['App']['UpdateProvider'](arg1);
 }
+
+
+export function UpdateStartupService() {
+  return window['go']['pulse']['App']['UpdateStartupService']();
+}

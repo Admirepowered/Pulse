@@ -39,6 +39,7 @@ type serviceConfig struct {
 	WorkingDirectory string   `json:"workingDirectory"`
 	Arguments        []string `json:"arguments"`
 	Daemon           bool     `json:"daemon"`
+	StartSignal      string   `json:"startSignal"`
 	StopSignal       string   `json:"stopSignal"`
 	ReloadSignal     string   `json:"reloadSignal"`
 	UserSession      bool     `json:"userSession"`
@@ -70,7 +71,7 @@ func main() {
 			os.Exit(1)
 		}
 		if config.EmbeddedCore {
-			if err := runEmbeddedCore(config, make(chan svc.ChangeRequest)); err != nil {
+			if _, err := runEmbeddedCore(config, make(chan svc.ChangeRequest)); err != nil {
 				writeLog("manual embedded core failed: " + err.Error())
 				os.Exit(1)
 			}
@@ -101,7 +102,8 @@ func (s pulseService) Execute(args []string, requests <-chan svc.ChangeRequest, 
 	for {
 		config, err := readConfig(s.configFile)
 		if err == nil && config.EmbeddedCore {
-			if err := runEmbeddedCore(config, requests); err != nil {
+			serviceStop, err := runEmbeddedCore(config, requests)
+			if err != nil {
 				if message := err.Error(); message != lastError {
 					writeLog("embedded core failed: " + message)
 					lastError = message
@@ -112,8 +114,18 @@ func (s pulseService) Execute(args []string, requests <-chan svc.ChangeRequest, 
 				}
 				continue
 			}
-			changes <- svc.Status{State: svc.StopPending}
-			return false, 0
+			if serviceStop {
+				changes <- svc.Status{State: svc.StopPending}
+				return false, 0
+			}
+			// Core was paused via stop signal; keep the Windows service resident
+			// until a start signal arrives or SCM stops the service.
+			lastError = ""
+			if shouldStop := waitForEmbeddedCoreStart(config, requests); shouldStop {
+				changes <- svc.Status{State: svc.StopPending}
+				return false, 0
+			}
+			continue
 		}
 		process, config, err := launchConfiguredProcess(s.configFile)
 		if err == nil {

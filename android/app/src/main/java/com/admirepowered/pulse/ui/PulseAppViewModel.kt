@@ -32,13 +32,20 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class PulseAppViewModel(application: Application) : AndroidViewModel(application) {
     private var lastConnectionSamples: Map<String, ConnectionSample> = emptyMap()
@@ -55,9 +62,21 @@ class PulseAppViewModel(application: Application) : AndroidViewModel(application
     init {
         loadSettings()
         loadProfiles()
+        ensureBundledExternalResourcesOnStartup()
         refreshRuntimeStatus()
         checkForUpdatesOnStartup()
         autoRefreshProfilesOnStartup()
+    }
+
+    private fun ensureBundledExternalResourcesOnStartup() {
+        viewModelScope.launch {
+            val extracted = withContext(Dispatchers.IO) {
+                runCatching { PulseExternalResourceStore.ensureBundled(getApplication()) }.getOrDefault(0)
+            }
+            if (extracted > 0) {
+                _state.update { it.copy(externalResources = loadExternalResourceItems()) }
+            }
+        }
     }
 
     fun setScreen(screen: PulseScreen) {
@@ -1161,7 +1180,15 @@ class PulseAppViewModel(application: Application) : AndroidViewModel(application
         if (profileId == _state.value.selectedProfileId) return
         PulseProfileStore.select(getApplication(), profileId)
         PulseLogStore.info(getApplication(), "切换订阅: $profileId")
-        _state.update { it.copy(selectedProfileId = profileId, profileMessage = "") }
+        _state.update {
+            it.copy(
+                selectedProfileId = profileId,
+                profileMessage = "",
+                proxyGroups = emptyList(),
+                rules = emptyList(),
+                providers = emptyList(),
+            )
+        }
         reloadCoreIfRunning("订阅已切换")
     }
 
@@ -1216,7 +1243,7 @@ class PulseAppViewModel(application: Application) : AndroidViewModel(application
             _state.update { it.copy(proxyMessage = "请先启动 Pulse VPN") }
             return
         }
-        if (_state.value.measuringProxyGroupName != null || _state.value.measuringProxyId != null) {
+        if (_state.value.measuringProxies || _state.value.measuringProxyGroupName != null || _state.value.measuringProxyId != null) {
             _state.update { it.copy(proxyMessage = "正在测速，请稍候") }
             return
         }
@@ -1227,23 +1254,33 @@ class PulseAppViewModel(application: Application) : AndroidViewModel(application
             _state.update { it.copy(proxyMessage = "没有可测速的节点") }
             return
         }
+        val testUrl = _state.value.delayTestUrl.ifBlank { com.admirepowered.pulse.core.DEFAULT_DELAY_TEST_URL }
         viewModelScope.launch {
-            _state.update { it.copy(measuringProxies = true, proxyMessage = "") }
-            val result = withContext(Dispatchers.IO) {
-                runCatching { PulseMihomoApi.testProxyDelays(targets, _state.value.delayTestUrl) }
-            }
-            result.onSuccess { count ->
-                _state.update {
-                    it.copy(
-                        proxyMessage = if (count == 0) "没有完成测速的节点" else "已测速 $count 个节点",
-                    )
+            _state.update { it.copy(measuringProxies = true, proxyMessage = "正在测速 0/${targets.size}") }
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    runCatching {
+                        PulseMihomoApi.testProxyDelays(targets, testUrl) { done, total ->
+                            if (done == total || done % 3 == 0) {
+                                _state.update { it.copy(proxyMessage = "正在测速 $done/$total") }
+                            }
+                        }
+                    }
                 }
-                refreshProxies()
-            }.onFailure { error ->
-                PulseLogStore.error(getApplication(), error.message ?: "测速失败")
-                _state.update { it.copy(proxyMessage = error.message ?: "测速失败") }
+                result.onSuccess { count ->
+                    _state.update {
+                        it.copy(
+                            proxyMessage = if (count == 0) "没有完成测速的节点" else "已测速 $count 个节点",
+                        )
+                    }
+                    refreshProxies()
+                }.onFailure { error ->
+                    PulseLogStore.error(getApplication(), error.message ?: "测速失败")
+                    _state.update { it.copy(proxyMessage = error.message ?: "测速失败") }
+                }
+            } finally {
+                _state.update { it.copy(measuringProxies = false) }
             }
-            _state.update { it.copy(measuringProxies = false) }
         }
     }
 
@@ -1262,23 +1299,33 @@ class PulseAppViewModel(application: Application) : AndroidViewModel(application
             _state.update { it.copy(proxyMessage = "${group.name} 没有可测速的节点") }
             return
         }
+        val testUrl = _state.value.delayTestUrl.ifBlank { com.admirepowered.pulse.core.DEFAULT_DELAY_TEST_URL }
         viewModelScope.launch {
-            _state.update { it.copy(measuringProxyGroupName = group.name, proxyMessage = "") }
-            val result = withContext(Dispatchers.IO) {
-                runCatching { PulseMihomoApi.testProxyDelays(targets, _state.value.delayTestUrl) }
-            }
-            result.onSuccess { count ->
-                _state.update {
-                    it.copy(
-                        proxyMessage = if (count == 0) "${group.name} 没有完成测速的节点" else "${group.name} 已测速 $count 个节点",
-                    )
+            _state.update { it.copy(measuringProxyGroupName = group.name, proxyMessage = "${group.name} 正在测速 0/${targets.size}") }
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    runCatching {
+                        PulseMihomoApi.testProxyDelays(targets, testUrl) { done, total ->
+                            if (done == total || done % 3 == 0) {
+                                _state.update { it.copy(proxyMessage = "${group.name} 正在测速 $done/$total") }
+                            }
+                        }
+                    }
                 }
-                refreshProxies()
-            }.onFailure { error ->
-                PulseLogStore.error(getApplication(), error.message ?: "${group.name} 测速失败")
-                _state.update { it.copy(proxyMessage = error.message ?: "${group.name} 测速失败") }
+                result.onSuccess { count ->
+                    _state.update {
+                        it.copy(
+                            proxyMessage = if (count == 0) "${group.name} 没有完成测速的节点" else "${group.name} 已测速 $count 个节点",
+                        )
+                    }
+                    refreshProxies()
+                }.onFailure { error ->
+                    PulseLogStore.error(getApplication(), error.message ?: "${group.name} 测速失败")
+                    _state.update { it.copy(proxyMessage = error.message ?: "${group.name} 测速失败") }
+                }
+            } finally {
+                _state.update { it.copy(measuringProxyGroupName = null) }
             }
-            _state.update { it.copy(measuringProxyGroupName = null) }
         }
     }
 
@@ -1287,26 +1334,30 @@ class PulseAppViewModel(application: Application) : AndroidViewModel(application
             _state.update { it.copy(proxyMessage = "请先启动 Pulse VPN") }
             return
         }
-        if (_state.value.measuringProxies || _state.value.measuringProxyGroupName != null) {
+        if (_state.value.measuringProxies || _state.value.measuringProxyGroupName != null || _state.value.measuringProxyId != null) {
             _state.update { it.copy(proxyMessage = "正在测速，请稍候") }
             return
         }
         val proxy = _state.value.proxyGroups
             .flatMap { it.proxies }
             .firstOrNull { it.id == proxyId } ?: return
+        val testUrl = _state.value.delayTestUrl.ifBlank { com.admirepowered.pulse.core.DEFAULT_DELAY_TEST_URL }
         viewModelScope.launch {
             _state.update { it.copy(measuringProxyId = proxyId, proxyMessage = "") }
-            val result = withContext(Dispatchers.IO) {
-                runCatching { PulseMihomoApi.testProxyDelay(proxy, _state.value.delayTestUrl) }
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    runCatching { PulseMihomoApi.testProxyDelay(proxy, testUrl) }
+                }
+                result.onSuccess {
+                    _state.update { it.copy(proxyMessage = "${proxy.name} 测速完成") }
+                    refreshProxies()
+                }.onFailure { error ->
+                    PulseLogStore.error(getApplication(), error.message ?: "${proxy.name} 测速失败")
+                    _state.update { it.copy(proxyMessage = error.message ?: "${proxy.name} 测速失败") }
+                }
+            } finally {
+                _state.update { it.copy(measuringProxyId = null) }
             }
-            result.onSuccess {
-                _state.update { it.copy(proxyMessage = "${proxy.name} 测速完成") }
-                refreshProxies()
-            }.onFailure { error ->
-                PulseLogStore.error(getApplication(), error.message ?: "${proxy.name} 测速失败")
-                _state.update { it.copy(proxyMessage = error.message ?: "${proxy.name} 测速失败") }
-            }
-            _state.update { it.copy(measuringProxyId = null) }
         }
     }
 
@@ -1535,33 +1586,42 @@ class PulseAppViewModel(application: Application) : AndroidViewModel(application
                     providerMessage = "正在更新$totalLabel: ${providers.size} 个",
                 )
             }
-            var successCount = 0
-            var failureCount = 0
-            withContext(Dispatchers.IO) {
-                providers.forEachIndexed { index, provider ->
-                    _state.update {
-                        it.copy(
-                            providerMessage = "正在更新 ${index + 1}/${providers.size}: ${provider.name}",
-                        )
+            val successCount = AtomicInteger(0)
+            val failureCount = AtomicInteger(0)
+            val completed = AtomicInteger(0)
+            val semaphore = Semaphore(4)
+            coroutineScope {
+                providers.map { provider ->
+                    async(Dispatchers.IO) {
+                        semaphore.withPermit {
+                            runCatching { PulseMihomoApi.updateProvider(provider.name, provider.kind) }
+                                .onSuccess {
+                                    successCount.incrementAndGet()
+                                    PulseLogStore.info(getApplication(), "${provider.kind.label}提供者已更新: ${provider.name}")
+                                }
+                                .onFailure { error ->
+                                    failureCount.incrementAndGet()
+                                    PulseLogStore.warn(
+                                        getApplication(),
+                                        "${provider.kind.label}提供者更新失败 ${provider.name}: ${error.message}",
+                                    )
+                                }
+                            val done = completed.incrementAndGet()
+                            _state.update {
+                                it.copy(
+                                    providerMessage = "正在更新 $done/${providers.size}: ${provider.name}",
+                                )
+                            }
+                        }
                     }
-                    runCatching { PulseMihomoApi.updateProvider(provider.name, provider.kind) }
-                        .onSuccess {
-                            successCount += 1
-                            PulseLogStore.info(getApplication(), "${provider.kind.label}提供者已更新: ${provider.name}")
-                        }
-                        .onFailure { error ->
-                            failureCount += 1
-                            PulseLogStore.warn(
-                                getApplication(),
-                                "${provider.kind.label}提供者更新失败 ${provider.name}: ${error.message}",
-                            )
-                        }
-                }
+                }.awaitAll()
             }
-            val message = if (failureCount == 0) {
-                "${totalLabel}已更新: $successCount 个"
+            val ok = successCount.get()
+            val fail = failureCount.get()
+            val message = if (fail == 0) {
+                "${totalLabel}已更新: $ok 个"
             } else {
-                "${totalLabel}更新完成: 成功 $successCount 个，失败 $failureCount 个"
+                "${totalLabel}更新完成: 成功 $ok 个，失败 $fail 个"
             }
             _state.update {
                 it.copy(
@@ -1589,12 +1649,16 @@ class PulseAppViewModel(application: Application) : AndroidViewModel(application
             return
         }
         viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    val traffic = PulseMihomoApi.traffic()
-                    val snapshot = PulseMihomoApi.connectionSnapshot()
+            val result = runCatching {
+                coroutineScope {
+                    val trafficDeferred = async(Dispatchers.IO) { PulseMihomoApi.traffic() }
+                    val snapshotDeferred = async(Dispatchers.IO) { PulseMihomoApi.connectionSnapshot() }
+                    val traffic = trafficDeferred.await()
+                    val snapshot = snapshotDeferred.await()
                     val memory = if (snapshot.memory == "0 B") {
-                        runCatching { PulseMihomoApi.memory() }.getOrDefault(snapshot.memory)
+                        withContext(Dispatchers.IO) {
+                            runCatching { PulseMihomoApi.memory() }.getOrDefault(snapshot.memory)
+                        }
                     } else {
                         snapshot.memory
                     }
@@ -1644,43 +1708,49 @@ class PulseAppViewModel(application: Application) : AndroidViewModel(application
         val selectedProfileId = _state.value.selectedProfileId
         val updateRouteLabel = if (useProxy) "通过代理" else "直连"
         viewModelScope.launch {
-            var successCount = 0
-            var failureCount = 0
-            var selectedUpdated = false
+            val successCount = AtomicInteger(0)
+            val failureCount = AtomicInteger(0)
+            val selectedUpdated = AtomicBoolean(false)
             _state.update {
                 it.copy(
                     refreshingProfileId = profiles.first().id,
                     profileMessage = "正在${updateRouteLabel}更新 ${profiles.size} 个订阅",
                 )
             }
-            profiles.forEach { profile ->
-                _state.update { it.copy(refreshingProfileId = profile.id) }
-                val result = withContext(Dispatchers.IO) {
-                    runCatching {
-                        PulseProfileStore.refreshFromUrl(
-                            context = getApplication(),
-                            profileId = profile.id,
-                            useProxy = useProxy,
-                        )
+            val semaphore = Semaphore(4)
+            coroutineScope {
+                profiles.map { profile ->
+                    async(Dispatchers.IO) {
+                        semaphore.withPermit {
+                            val result = runCatching {
+                                PulseProfileStore.refreshFromUrl(
+                                    context = getApplication(),
+                                    profileId = profile.id,
+                                    useProxy = useProxy,
+                                )
+                            }
+                            result.onSuccess { record ->
+                                successCount.incrementAndGet()
+                                if (record.id == selectedProfileId) selectedUpdated.set(true)
+                                PulseLogStore.info(getApplication(), "订阅已更新: ${record.name}")
+                            }.onFailure { error ->
+                                failureCount.incrementAndGet()
+                                PulseLogStore.error(getApplication(), "更新订阅失败 ${profile.name}: ${error.message}")
+                            }
+                        }
                     }
-                }
-                result.onSuccess { record ->
-                    successCount += 1
-                    if (record.id == selectedProfileId) selectedUpdated = true
-                    PulseLogStore.info(getApplication(), "订阅已更新: ${record.name}")
-                }.onFailure { error ->
-                    failureCount += 1
-                    PulseLogStore.error(getApplication(), "更新订阅失败 ${profile.name}: ${error.message}")
-                }
+                }.awaitAll()
             }
-            val message = if (failureCount == 0) {
-                "全部订阅已${updateRouteLabel}更新: $successCount 个"
+            val ok = successCount.get()
+            val fail = failureCount.get()
+            val message = if (fail == 0) {
+                "全部订阅已${updateRouteLabel}更新: $ok 个"
             } else {
-                "订阅${updateRouteLabel}更新完成: 成功 $successCount 个，失败 $failureCount 个"
+                "订阅${updateRouteLabel}更新完成: 成功 $ok 个，失败 $fail 个"
             }
             reloadProfiles(selectedProfileId, message)
             _state.update { it.copy(refreshingProfileId = null, profileMessage = message) }
-            if (selectedUpdated) {
+            if (selectedUpdated.get()) {
                 reloadCoreIfRunning("订阅已更新")
             }
         }
@@ -2304,15 +2374,31 @@ class PulseAppViewModel(application: Application) : AndroidViewModel(application
             )
         }
         viewModelScope.launch {
-            delay(1_200)
+            delay(350)
+            var ready = false
+            for (attempt in 0 until 20) {
+                if (PulseCoreBridge.isRunning()) {
+                    val reachable = withContext(Dispatchers.IO) {
+                        runCatching { PulseMihomoApi.version() }.isSuccess
+                    }
+                    if (reachable) {
+                        ready = true
+                        break
+                    }
+                }
+                delay(250)
+            }
             refreshRuntimeStatus()
-            refreshProxies()
-            val resultMessage = if (PulseCoreBridge.isRunning()) {
+            if (ready) {
+                refreshProxies()
+                refreshRules()
+            }
+            val resultMessage = if (ready && PulseCoreBridge.isRunning()) {
                 "$message，代理已重载"
             } else {
                 PulseCoreBridge.lastError().ifBlank { "$message，代理重载失败" }
             }
-            _state.update { it.copy(profileMessage = resultMessage, loadingProxies = false) }
+            _state.update { it.copy(profileMessage = resultMessage, loadingProxies = if (ready) it.loadingProxies else false) }
         }
     }
 

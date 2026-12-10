@@ -1,6 +1,6 @@
 GIT := git -c safe.directory=$(CURDIR)
 COUNT ?= $(shell $(GIT) rev-list --count HEAD)
-SERVICE_NUMBER ?= 3
+SERVICE_NUMBER ?= 4
 TAG := $(firstword $(shell $(GIT) tag --points-at HEAD --list "v*"))
 BASE_VERSION := $(patsubst v%,%,$(TAG))
 VERSION ?= $(if $(TAG),$(BASE_VERSION)-P$(COUNT),P$(COUNT))
@@ -107,6 +107,9 @@ build-windows-service-mihomo: clean-windows-service-embedded build-windows-servi
 build-android: clean-android
 	@if [ -z "$$ANDROID_HOME" ] && [ -z "$$ANDROID_SDK_ROOT" ]; then echo "ANDROID_HOME or ANDROID_SDK_ROOT is required" >&2; exit 1; fi
 	@SDK_DIR="$${ANDROID_HOME:-$${ANDROID_SDK_ROOT}}"; printf 'sdk.dir=%s\n' "$$SDK_DIR" > android/local.properties
+	@mkdir -p android/app/src/main/assets/geodata
+	@if [ ! -s android/app/src/main/assets/geodata/GeoSite.dat ]; then curl -fL --retry 3 --retry-delay 2 -o android/app/src/main/assets/geodata/GeoSite.dat https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat; fi
+	@if [ ! -s android/app/src/main/assets/geodata/geoip.metadb ]; then curl -fL --retry 3 --retry-delay 2 -o android/app/src/main/assets/geodata/geoip.metadb https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb; fi
 	android/native/build-android.sh
 	android/native/collect-binaries.sh
 	cd android && ./gradlew assembleRelease -PpulseVersionName=$(VERSION) -PpulseVersionCode=$(ANDROID_VERSION_CODE)

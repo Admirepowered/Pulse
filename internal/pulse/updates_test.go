@@ -1,6 +1,9 @@
 package pulse
 
 import (
+	"archive/zip"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -66,5 +69,53 @@ func TestUpdateAssetPriorityMatchesBuildVariant(t *testing.T) {
 				t.Fatalf("updateAssetPriority(%q, %q) ok = %t, want %t", tt.name, tt.wantVariant, ok, tt.ok)
 			}
 		})
+	}
+}
+
+func TestBuildWindowsUpdateScriptUsesSingleQuotesAndVisibleFlag(t *testing.T) {
+	script := buildWindowsUpdateScript(1234, `C:\Users\a$b\Pulse.exe`, `C:\Program Files\Pulse\Pulse.exe`, `C:\Temp\update.log`)
+	if !strings.Contains(script, `'C:\Users\a$b\Pulse.exe'`) {
+		t.Fatalf("expected single-quoted source path without escaping, got:\n%s", script)
+	}
+	if !strings.Contains(script, `'C:\Program Files\Pulse\Pulse.exe'`) {
+		t.Fatalf("expected single-quoted target path, got:\n%s", script)
+	}
+	if !strings.Contains(script, "--start-visible") {
+		t.Fatalf("expected relaunch with --start-visible, got:\n%s", script)
+	}
+}
+
+func TestExtractZipUpdateWithBundledGeodata(t *testing.T) {
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, "Pulse-P140-windows-service-embedded-amd64.exe.zip")
+	f, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatalf("create zip: %v", err)
+	}
+	zw := zip.NewWriter(f)
+	for name, content := range map[string]string{
+		"GeoSite.dat": "geosite",
+		"geoip.metadb": "geoip",
+		"Pulse-P140-windows-service-embedded-amd64.exe": "MZfake",
+	} {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatalf("zip create %s: %v", name, err)
+		}
+		if _, err := w.Write([]byte(content)); err != nil {
+			t.Fatalf("zip write %s: %v", name, err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip close: %v", err)
+	}
+	_ = f.Close()
+
+	extracted, err := extractZipUpdate(zipPath)
+	if err != nil {
+		t.Fatalf("extractZipUpdate failed: %v", err)
+	}
+	if filepath.Base(extracted) != "Pulse-P140-windows-service-embedded-amd64.exe" {
+		t.Fatalf("unexpected extracted binary: %s", extracted)
 	}
 }

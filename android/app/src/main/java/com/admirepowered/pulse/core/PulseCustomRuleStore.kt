@@ -95,11 +95,9 @@ object PulseCustomRuleStore {
     }
 
     private fun applyRuntimeSettings(content: String, settings: PulseSettings): String {
-        return setTopLevelValue(
-            setTopLevelValue(content, "log-level", settings.coreLogLevel),
-            "mode",
-            settings.proxyMode,
-        )
+        val withLog = setTopLevelValue(content, "log-level", settings.coreLogLevel)
+        val withMode = setTopLevelValue(withLog, "mode", settings.proxyMode)
+        return setTopLevelValue(withMode, "secret", "\"\"")
     }
 
     private fun setTopLevelValue(content: String, key: String, value: String): String {

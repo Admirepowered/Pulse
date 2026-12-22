@@ -36,8 +36,10 @@ import {
     FetchProviders,
     FetchProxyGroups,
     FetchRules,
+    GetCustomNodeGroupMembers,
     GetLogs,
     GetSnapshot,
+    GetProfileProxyGroups,
     GetProfileProxyNames,
     ImportProfileFromFile,
     ListBackgroundImages,
@@ -50,6 +52,7 @@ import {
     OpenURL,
     ReadBackgroundImageDataURL,
     ReadProfileContent,
+    RemoveProxyFromGroup,
     RemoveProxyNode,
     ReadProfileCustomRules,
     ReadProfileRulePolicies,
@@ -62,6 +65,8 @@ import {
     SelectBackgroundImage,
     SelectProxy,
     SetActiveProfile,
+    SetGroupCustomProxies,
+    SetProxyTargetGroups,
     StartCore,
     StopCore,
     TestProxyGroup,
@@ -157,6 +162,12 @@ function App() {
     const [nodeEditorOpen, setNodeEditorOpen] = useState(false);
     const [chainEditorOpen, setChainEditorOpen] = useState(false);
     const [proxyNames, setProxyNames] = useState<string[]>([]);
+    const [profileGroupNames, setProfileGroupNames] = useState<string[]>([]);
+    const [groupAssignModal, setGroupAssignModal] = useState<
+        | { mode: 'group'; title: string; subtitle: string; options: string[]; selected: string[] }
+        | { mode: 'node'; title: string; subtitle: string; options: string[]; selected: string[] }
+        | null
+    >(null);
     const settingsSaveSeqRef = useRef(0);
     const settingsSaveQueueRef = useRef<Promise<void>>(Promise.resolve());
     const settingsSnapshotHoldUntilRef = useRef(0);
@@ -326,8 +337,12 @@ function App() {
         }
         setBusy(true);
         try {
-            const names = await GetProfileProxyNames(activeProfileID) as string[];
-            setProxyNames(names);
+            const [names, groupList] = await Promise.all([
+                GetProfileProxyNames(activeProfileID) as Promise<string[]>,
+                GetProfileProxyGroups(activeProfileID) as Promise<string[]>,
+            ]);
+            setProxyNames(names || []);
+            setProfileGroupNames(groupList || []);
             setChainEditorOpen(true);
         } catch (error) {
             setNotice(error instanceof Error ? error.message : String(error));
@@ -341,6 +356,94 @@ function App() {
         const ok = await run(() => AddRelayGroup(activeProfileID, new Models.RelayChainConfig(config)));
         if (ok) setNotice(t('chainCreated'));
     }, [activeProfileID, run, t]);
+
+    const assignableCustomProxies = useMemo(() => {
+        const raw = snapshot.customNodeNames || [];
+        const set = new Set(raw);
+        // Exclude bare relay chain group names when the concrete "<name>-chain" proxy exists.
+        return raw.filter((name) => !set.has(`${name}-chain`));
+    }, [snapshot.customNodeNames]);
+
+    const handleOpenGroupNodesModal = useCallback(async (groupName: string) => {
+        if (!activeProfileID) {
+            setNotice(t('selectProfileFirst'));
+            return;
+        }
+        const options = assignableCustomProxies;
+        if (options.length === 0) {
+            setNotice(t('noCustomNodesToAdd'));
+            return;
+        }
+        setBusy(true);
+        try {
+            const membersMap = await GetCustomNodeGroupMembers(activeProfileID) as Record<string, string[]>;
+            const liveGroup = groups.find((g) => g.name === groupName);
+            const liveNames = new Set((liveGroup?.nodes || []).map((n) => n.name));
+            const storedNames = new Set(membersMap?.[groupName] || []);
+            const selected = options.filter((name) => storedNames.has(name) || liveNames.has(name));
+            setGroupAssignModal({
+                mode: 'group',
+                title: t('manageGroupNodes'),
+                subtitle: groupName,
+                options,
+                selected,
+            });
+        } catch (error) {
+            setNotice(error instanceof Error ? error.message : String(error));
+        } finally {
+            setBusy(false);
+        }
+    }, [activeProfileID, assignableCustomProxies, groups, t]);
+
+    const handleOpenNodeGroupsModal = useCallback(async (nodeName: string) => {
+        if (!activeProfileID) {
+            setNotice(t('selectProfileFirst'));
+            return;
+        }
+        setBusy(true);
+        try {
+            const [groupList, membersMap] = await Promise.all([
+                GetProfileProxyGroups(activeProfileID) as Promise<string[]>,
+                GetCustomNodeGroupMembers(activeProfileID) as Promise<Record<string, string[]>>,
+            ]);
+            const options = (groupList || []).filter((g) => g !== 'Custom');
+            const selected = options.filter((g) => {
+                const stored = membersMap?.[g] || [];
+                if (stored.includes(nodeName)) return true;
+                const liveGroup = groups.find((item) => item.name === g);
+                return Boolean(liveGroup?.nodes.some((n) => n.name === nodeName));
+            });
+            setGroupAssignModal({
+                mode: 'node',
+                title: t('addToGroup'),
+                subtitle: nodeName,
+                options,
+                selected,
+            });
+        } catch (error) {
+            setNotice(error instanceof Error ? error.message : String(error));
+        } finally {
+            setBusy(false);
+        }
+    }, [activeProfileID, groups, t]);
+
+    const handleRemoveFromGroup = useCallback(async (groupName: string, nodeName: string) => {
+        if (!activeProfileID) return;
+        const ok = await run(() => RemoveProxyFromGroup(activeProfileID, groupName, nodeName));
+        if (ok) setNotice(t('groupUpdated'));
+    }, [activeProfileID, run, t]);
+
+    const handleSaveGroupAssign = useCallback(async () => {
+        if (!activeProfileID || !groupAssignModal) return;
+        const modal = groupAssignModal;
+        setGroupAssignModal(null);
+        const ok = await run(() =>
+            modal.mode === 'group'
+                ? SetGroupCustomProxies(activeProfileID, modal.subtitle, modal.selected)
+                : SetProxyTargetGroups(activeProfileID, modal.subtitle, modal.selected)
+        );
+        if (ok) setNotice(t('groupUpdated'));
+    }, [activeProfileID, groupAssignModal, run, t]);
 
     const handleActivateProfile = useCallback(async (id: string) => {
         const target = snapshot.profiles.find((p) => p.id === id);
@@ -768,6 +871,9 @@ function App() {
                         onAddNode={handleOpenNodeEditor}
                         onCreateChain={handleOpenChainEditor}
                         onRemoveNode={handleRemoveNode}
+                        onManageGroupNodes={handleOpenGroupNodesModal}
+                        onManageNodeGroups={handleOpenNodeGroupsModal}
+                        onRemoveFromGroup={handleRemoveFromGroup}
                         customNodeNames={snapshot.customNodeNames}
                     />
                 )}
@@ -957,9 +1063,54 @@ function App() {
                 <RelayChainModal
                     t={t}
                     proxyNames={proxyNames}
+                    groupNames={profileGroupNames}
                     onSave={(config) => { handleCreateChain(config); }}
                     onClose={() => setChainEditorOpen(false)}
                 />
+            )}
+
+            {groupAssignModal && (
+                <div className="modalBackdrop">
+                    <div className="modal compactModal">
+                        <div className="panelHead">
+                            <div>
+                                <h2>{groupAssignModal.title}</h2>
+                                <span>{groupAssignModal.subtitle}</span>
+                            </div>
+                            <button className="iconButton" onClick={() => setGroupAssignModal(null)}>
+                                <X size={18}/>
+                            </button>
+                        </div>
+                        <div className="groupCheckGrid">
+                            {groupAssignModal.options.map((option) => {
+                                const checked = groupAssignModal.selected.includes(option);
+                                return (
+                                    <button
+                                        type="button"
+                                        key={option}
+                                        className={checked ? 'groupCheckItem checked' : 'groupCheckItem'}
+                                        onClick={() => setGroupAssignModal((current) => {
+                                            if (!current) return current;
+                                            const next = current.selected.includes(option)
+                                                ? current.selected.filter((item) => item !== option)
+                                                : [...current.selected, option];
+                                            return {...current, selected: next};
+                                        })}
+                                    >
+                                        <span>{option}</span>
+                                        {checked && <span className="groupCheckMark">✓</span>}
+                                    </button>
+                                );
+                            })}
+                        </div>
+                        <div className="modalActions">
+                            <button onClick={() => setGroupAssignModal(null)}>{t('cancel')}</button>
+                            <button className="primary" onClick={handleSaveGroupAssign}>
+                                <Save size={17}/>{t('save')}
+                            </button>
+                        </div>
+                    </div>
+                </div>
             )}
 
         </main>

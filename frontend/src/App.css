@@ -2035,3 +2035,51 @@ textarea {
         justify-content: flex-start;
     }
 }
+
+.groupCheckGrid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    gap: 8px;
+    max-height: 240px;
+    overflow-y: auto;
+    padding: 2px 0;
+}
+
+.groupCheckItem {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 6px;
+    border: 1px solid #d9e1ea;
+    background: rgba(255, 255, 255, var(--surface-button-alpha, .7));
+    text-align: left;
+    font-size: .86rem;
+    cursor: pointer;
+}
+
+.groupCheckItem span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.groupCheckItem.checked {
+    border-color: #0f766e;
+    background: rgba(232, 250, 246, var(--surface-success-alpha, .85));
+    color: #0f766e;
+    font-weight: 600;
+}
+
+.shell.darkTheme .groupCheckItem {
+    border-color: #3a3a3a;
+    background: #232323;
+    color: #e2e6ee;
+}
+
+.shell.darkTheme .groupCheckItem.checked {
+    border-color: #14b8a6;
+    background: rgba(20, 184, 166, .2);
+    color: #5eead4;
+}

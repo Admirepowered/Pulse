@@ -664,6 +664,7 @@ export class RelayChainConfig {
     name: string;
     node1: string;
     node2: string;
+    targetGroups?: string[];
 
     static createFrom(source: any = {}) {
         return new RelayChainConfig(source);
@@ -674,6 +675,7 @@ export class RelayChainConfig {
         this.name = source["name"];
         this.node1 = source["node1"];
         this.node2 = source["node2"];
+        this.targetGroups = source["targetGroups"];
     }
 
 	convertValues(a: any, classs: any, asMap: boolean = false): any {

@@ -103,3 +103,15 @@ export function UpdateProfileWithProxy(arg1:string,arg2:boolean):Promise<pulse.P
 export function UpdateProvider(arg1:string):Promise<void>;
 
 export function UpdateStartupService():Promise<void>;
+
+export function GetProfileProxyGroups(arg1:string):Promise<Array<string>>;
+
+export function GetCustomNodeGroupMembers(arg1:string):Promise<Record<string, Array<string>>>;
+
+export function AddProxyToGroup(arg1:string,arg2:string,arg3:string):Promise<void>;
+
+export function RemoveProxyFromGroup(arg1:string,arg2:string,arg3:string):Promise<void>;
+
+export function SetProxyTargetGroups(arg1:string,arg2:string,arg3:Array<string>):Promise<void>;
+
+export function SetGroupCustomProxies(arg1:string,arg2:string,arg3:Array<string>):Promise<void>;

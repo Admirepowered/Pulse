@@ -207,3 +207,27 @@ export function UpdateProvider(arg1) {
 export function UpdateStartupService() {
   return window['go']['pulse']['App']['UpdateStartupService']();
 }
+
+export function GetProfileProxyGroups(arg1) {
+  return window['go']['pulse']['App']['GetProfileProxyGroups'](arg1);
+}
+
+export function GetCustomNodeGroupMembers(arg1) {
+  return window['go']['pulse']['App']['GetCustomNodeGroupMembers'](arg1);
+}
+
+export function AddProxyToGroup(arg1, arg2, arg3) {
+  return window['go']['pulse']['App']['AddProxyToGroup'](arg1, arg2, arg3);
+}
+
+export function RemoveProxyFromGroup(arg1, arg2, arg3) {
+  return window['go']['pulse']['App']['RemoveProxyFromGroup'](arg1, arg2, arg3);
+}
+
+export function SetProxyTargetGroups(arg1, arg2, arg3) {
+  return window['go']['pulse']['App']['SetProxyTargetGroups'](arg1, arg2, arg3);
+}
+
+export function SetGroupCustomProxies(arg1, arg2, arg3) {
+  return window['go']['pulse']['App']['SetGroupCustomProxies'](arg1, arg2, arg3);
+}

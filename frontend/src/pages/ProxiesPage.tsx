@@ -1,10 +1,27 @@
-﻿import {Check, LoaderCircle, Link, Plus, TimerReset, Trash2, X} from 'lucide-react';
+﻿import {Check, FolderPlus, Link, LoaderCircle, Plus, TimerReset, Trash2, X} from 'lucide-react';
 import {useState} from 'react';
 import {SearchBox, StatusPill} from '../components/common';
 import type {Translator} from '../i18n';
 import type {ProxyGroup} from '../types';
 
-export function ProxiesPage({groups, query, t, testingGroup, groupStatus, onQueryChange, onSelect, onTestGroup, onTestNode, onAddNode, onCreateChain, onRemoveNode, customNodeNames}: {
+export function ProxiesPage({
+    groups,
+    query,
+    t,
+    testingGroup,
+    groupStatus,
+    onQueryChange,
+    onSelect,
+    onTestGroup,
+    onTestNode,
+    onAddNode,
+    onCreateChain,
+    onRemoveNode,
+    onManageGroupNodes,
+    onManageNodeGroups,
+    onRemoveFromGroup,
+    customNodeNames,
+}: {
     groups: ProxyGroup[];
     query: string;
     t: Translator;
@@ -17,9 +34,16 @@ export function ProxiesPage({groups, query, t, testingGroup, groupStatus, onQuer
     onAddNode?: () => void;
     onCreateChain?: () => void;
     onRemoveNode?: (group: string, node: string) => void;
+    onManageGroupNodes?: (groupName: string) => void;
+    onManageNodeGroups?: (nodeName: string) => void;
+    onRemoveFromGroup?: (groupName: string, nodeName: string) => void;
     customNodeNames?: string[];
 }) {
     const [menu, setMenu] = useState<{ x: number; y: number; group: string; node: string } | null>(null);
+    const customSet = new Set(customNodeNames || []);
+    const hasAssignableCustom = (customNodeNames || []).length > 0;
+    const isOwnChainGroup = (group: ProxyGroup) =>
+        group.nodes.length === 1 && group.nodes[0].name === `${group.name}-chain` && customSet.has(group.nodes[0].name);
 
     return (
         <section className="stack proxyPage" onClick={() => setMenu(null)}>
@@ -40,13 +64,14 @@ export function ProxiesPage({groups, query, t, testingGroup, groupStatus, onQuer
             </div>
             {groups.map((group) => {
                 const status = groupStatus[group.name];
+                const canAddToGroup = Boolean(onManageGroupNodes) && hasAssignableCustom && group.name !== 'Custom' && !isOwnChainGroup(group);
                 return (
                     <details className="panel proxyGroup" key={group.name}>
                         <summary className="proxyGroupHead">
                             <span className="summaryChevron" aria-hidden="true"/>
                             <div className="proxyGroupTitle">
                                 <h2>{group.name}</h2>
-                                <span>{group.type} 路 {group.now || t('notSelected')}</span>
+                                <span>{group.type} · {group.now || t('notSelected')}</span>
                             </div>
                             <StatusPill ok={Boolean(group.now)} label={`${group.nodes.length} ${t('nodes')}`}/>
                             {status && (
@@ -58,6 +83,19 @@ export function ProxiesPage({groups, query, t, testingGroup, groupStatus, onQuer
                                     {status === 'done' && <Check size={14}/>}
                                     {status === 'failed' && <X size={14}/>}
                                 </span>
+                            )}
+                            {canAddToGroup && (
+                                <button
+                                    className="iconButton proxyTestButton"
+                                    title={t('manageGroupNodes')}
+                                    onClick={(event) => {
+                                        event.preventDefault();
+                                        event.stopPropagation();
+                                        onManageGroupNodes?.(group.name);
+                                    }}
+                                >
+                                    <FolderPlus size={16}/>
+                                </button>
                             )}
                             <button
                                 className="iconButton proxyTestButton"
@@ -84,7 +122,7 @@ export function ProxiesPage({groups, query, t, testingGroup, groupStatus, onQuer
                                     }}
                                 >
                                     <span>{node.name}</span>
-                                    <small>{node.type || 'proxy'} 路 {node.delay >= 0 ? `${node.delay}ms` : t('pending')}</small>
+                                    <small>{node.type || 'proxy'} · {node.delay >= 0 ? `${node.delay}ms` : t('pending')}</small>
                                     {node.name === group.now && <Check size={16}/>}
                                 </button>
                             ))}
@@ -100,7 +138,23 @@ export function ProxiesPage({groups, query, t, testingGroup, groupStatus, onQuer
                     }}>
                         <TimerReset size={15}/>{t('testNode')}
                     </button>
-                    {onRemoveNode && (!customNodeNames || customNodeNames.includes(menu.node)) && (
+                    {onManageNodeGroups && customSet.has(menu.node) && (
+                        <button onClick={() => {
+                            onManageNodeGroups(menu.node);
+                            setMenu(null);
+                        }}>
+                            <FolderPlus size={15}/>{t('addToGroup')}
+                        </button>
+                    )}
+                    {onRemoveFromGroup && customSet.has(menu.node) && menu.group !== 'Custom' && menu.node !== `${menu.group}-chain` && (
+                        <button onClick={() => {
+                            onRemoveFromGroup(menu.group, menu.node);
+                            setMenu(null);
+                        }}>
+                            <X size={15}/>{t('removeFromGroup')}
+                        </button>
+                    )}
+                    {onRemoveNode && (!customNodeNames || customSet.has(menu.node)) && (
                         <button onClick={() => {
                             onRemoveNode(menu.group, menu.node);
                             setMenu(null);

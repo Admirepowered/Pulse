@@ -159,6 +159,13 @@ const zh = {
     selectProfileFirst: '请先选择一个配置',
     removeNode: '删除节点',
     updateService: '更新服务',
+    targetGroups: '添加到分组',
+    targetGroupsHint: '可选，创建后也可在任意分组中随时添加或移除',
+    addToGroup: '加入分组',
+    removeFromGroup: '从此分组移除',
+    manageGroupNodes: '添加代理链 / 自定义节点',
+    noCustomNodesToAdd: '暂无可添加的代理链或自定义节点',
+    groupUpdated: '分组节点已更新',
 } as const;
 
 const en: Record<keyof typeof zh, string> = {
@@ -320,6 +327,13 @@ const en: Record<keyof typeof zh, string> = {
     selectProfileFirst: 'Select a profile first',
     removeNode: 'Remove Node',
     updateService: 'Update Service',
+    targetGroups: 'Add to Groups',
+    targetGroupsHint: 'Optional; you can also add or remove from any group anytime',
+    addToGroup: 'Add to Groups',
+    removeFromGroup: 'Remove from Group',
+    manageGroupNodes: 'Add Chains / Custom Nodes',
+    noCustomNodesToAdd: 'No relay chains or custom nodes available',
+    groupUpdated: 'Group updated',
 };
 
 export type I18nKey = keyof typeof zh;

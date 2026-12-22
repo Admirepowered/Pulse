@@ -322,14 +322,16 @@ type ProxyNodeConfig struct {
 }
 
 type RelayChainConfig struct {
-	Name  string `json:"name"`
-	Node1 string `json:"node1"`
-	Node2 string `json:"node2"`
+	Name         string   `json:"name"`
+	Node1        string   `json:"node1"`
+	Node2        string   `json:"node2"`
+	TargetGroups []string `json:"targetGroups,omitempty"`
 }
 
 type CustomNodeEntry struct {
-	Nodes       []ProxyNodeConfig  `json:"nodes"`
-	RelayChains []RelayChainConfig `json:"relayChains"`
+	Nodes        []ProxyNodeConfig   `json:"nodes"`
+	RelayChains  []RelayChainConfig  `json:"relayChains"`
+	GroupMembers map[string][]string `json:"groupMembers,omitempty"`
 }
 
 const (
@@ -2097,6 +2099,57 @@ func normalizeProxyNodeConfig(node ProxyNodeConfig) (ProxyNodeConfig, error) {
 	return node, nil
 }
 
+func cloneCustomNodeEntry(entry CustomNodeEntry) CustomNodeEntry {
+	out := CustomNodeEntry{
+		Nodes:       append([]ProxyNodeConfig(nil), entry.Nodes...),
+		RelayChains: make([]RelayChainConfig, len(entry.RelayChains)),
+	}
+	for i, c := range entry.RelayChains {
+		c.TargetGroups = append([]string(nil), c.TargetGroups...)
+		out.RelayChains[i] = c
+	}
+	if entry.GroupMembers != nil {
+		out.GroupMembers = make(map[string][]string, len(entry.GroupMembers))
+		for k, v := range entry.GroupMembers {
+			out.GroupMembers[k] = append([]string(nil), v...)
+		}
+	}
+	return out
+}
+
+func resolveCustomProxyName(entry CustomNodeEntry, name string) string {
+	name = strings.TrimSpace(name)
+	for _, c := range entry.RelayChains {
+		if c.Name == name {
+			return c.Name + "-chain"
+		}
+		if c.Name+"-chain" == name {
+			return c.Name + "-chain"
+		}
+	}
+	return name
+}
+
+func appendUniqueString(list []string, value string) []string {
+	for _, item := range list {
+		if item == value {
+			return list
+		}
+	}
+	return append(list, value)
+}
+
+func removeStringItem(list []string, target string) []string {
+	out := make([]string, 0, len(list))
+	for _, item := range list {
+		if item == target {
+			continue
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
 func (a *App) AddProxyNode(profileID string, node ProxyNodeConfig) error {
 	normalized, err := normalizeProxyNodeConfig(node)
 	if err != nil {
@@ -2127,7 +2180,7 @@ func (a *App) AddProxyNode(profileID string, node ProxyNodeConfig) error {
 			}
 		}
 	}
-	previous := entry
+	previous := cloneCustomNodeEntry(entry)
 	entry.Nodes = append(entry.Nodes, node)
 	if err := a.writeCustomNodes(profileID, entry); err != nil {
 		return fmt.Errorf("write custom nodes: %w", err)
@@ -2140,6 +2193,7 @@ func (a *App) AddProxyNode(profileID string, node ProxyNodeConfig) error {
 		}
 	}
 	a.appendLog("info", "custom proxy node added: "+node.Name)
+	a.emitStateChanged()
 	return nil
 }
 
@@ -2161,6 +2215,7 @@ func (a *App) RemoveProxyNode(profileID string, nodeName string) error {
 		return fmt.Errorf("read custom nodes: %w", err)
 	}
 	found := false
+	removedNames := map[string]bool{nodeName: true}
 	filtered := make([]ProxyNodeConfig, 0, len(entry.Nodes))
 	for _, n := range entry.Nodes {
 		if n.Name == nodeName {
@@ -2173,6 +2228,8 @@ func (a *App) RemoveProxyNode(profileID string, nodeName string) error {
 	for _, c := range entry.RelayChains {
 		if c.Name == nodeName || c.Name+"-chain" == nodeName || c.Node1 == nodeName || c.Node2 == nodeName {
 			found = true
+			removedNames[c.Name] = true
+			removedNames[c.Name+"-chain"] = true
 			continue
 		}
 		filteredChains = append(filteredChains, c)
@@ -2182,6 +2239,21 @@ func (a *App) RemoveProxyNode(profileID string, nodeName string) error {
 	}
 	entry.Nodes = filtered
 	entry.RelayChains = filteredChains
+	if entry.GroupMembers != nil {
+		for gname, members := range entry.GroupMembers {
+			next := make([]string, 0, len(members))
+			for _, m := range members {
+				if !removedNames[m] {
+					next = append(next, m)
+				}
+			}
+			if len(next) == 0 {
+				delete(entry.GroupMembers, gname)
+			} else {
+				entry.GroupMembers[gname] = next
+			}
+		}
+	}
 	if err := a.writeCustomNodes(profileID, entry); err != nil {
 		return fmt.Errorf("write custom nodes: %w", err)
 	}
@@ -2192,13 +2264,87 @@ func (a *App) RemoveProxyNode(profileID string, nodeName string) error {
 		}
 	}
 	a.appendLog("info", "custom proxy node removed: "+nodeName)
+	a.emitStateChanged()
 	return nil
+}
+
+func (a *App) materializeGroupMembers(profileID string, entry *CustomNodeEntry) {
+	if entry.GroupMembers != nil {
+		return
+	}
+	entry.GroupMembers = make(map[string][]string)
+	hasChainTargets := false
+	for _, c := range entry.RelayChains {
+		if len(c.TargetGroups) > 0 {
+			hasChainTargets = true
+			chainProxyName := c.Name + "-chain"
+			for _, g := range c.TargetGroups {
+				g = strings.TrimSpace(g)
+				if g != "" {
+					entry.GroupMembers[g] = appendUniqueString(entry.GroupMembers[g], chainProxyName)
+				}
+			}
+		}
+	}
+	if hasChainTargets {
+		return
+	}
+	injectable := make([]string, 0, len(entry.RelayChains)+len(entry.Nodes))
+	for _, c := range entry.RelayChains {
+		if c.Name != "" {
+			injectable = append(injectable, c.Name+"-chain")
+		}
+	}
+	for _, n := range entry.Nodes {
+		if n.Name != "" {
+			injectable = append(injectable, n.Name)
+		}
+	}
+	if len(injectable) == 0 {
+		return
+	}
+	a.mu.Lock()
+	profile, ok := a.profileByIDLocked(profileID)
+	a.mu.Unlock()
+	if !ok {
+		return
+	}
+	data, err := os.ReadFile(profile.Path)
+	if err != nil {
+		return
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return
+	}
+	root := yamlRootMapping(&doc)
+	if root == nil {
+		return
+	}
+	groups := yamlMappingValue(root, "proxy-groups")
+	if groups == nil || groups.Kind != yaml.SequenceNode {
+		return
+	}
+	for _, g := range groups.Content {
+		if g.Kind != yaml.MappingNode {
+			continue
+		}
+		gname := strings.TrimSpace(yamlScalarString(yamlMappingValue(g, "name")))
+		gtype := strings.ToLower(strings.TrimSpace(yamlScalarString(yamlMappingValue(g, "type"))))
+		if gname == "" || gname == "Custom" || gtype != "select" {
+			continue
+		}
+		for _, name := range injectable {
+			entry.GroupMembers[gname] = appendUniqueString(entry.GroupMembers[gname], name)
+		}
+	}
 }
 
 func (a *App) AddRelayGroup(profileID string, config RelayChainConfig) error {
 	config.Name = strings.TrimSpace(config.Name)
 	config.Node1 = strings.TrimSpace(config.Node1)
 	config.Node2 = strings.TrimSpace(config.Node2)
+	config.TargetGroups = uniqueStrings(nonEmptyStrings(config.TargetGroups))
 	if config.Name == "" || config.Node1 == "" || config.Node2 == "" {
 		return errors.New("relay chain requires name, node1, and node2")
 	}
@@ -2222,7 +2368,14 @@ func (a *App) AddRelayGroup(profileID string, config RelayChainConfig) error {
 			return fmt.Errorf("relay chain %q already exists", config.Name)
 		}
 	}
-	previous := entry
+	previous := cloneCustomNodeEntry(entry)
+	if len(config.TargetGroups) > 0 {
+		a.materializeGroupMembers(profileID, &entry)
+		chainProxyName := config.Name + "-chain"
+		for _, g := range config.TargetGroups {
+			entry.GroupMembers[g] = appendUniqueString(entry.GroupMembers[g], chainProxyName)
+		}
+	}
 	entry.RelayChains = append(entry.RelayChains, config)
 	if err := a.writeCustomNodes(profileID, entry); err != nil {
 		return fmt.Errorf("write custom nodes: %w", err)
@@ -2235,6 +2388,271 @@ func (a *App) AddRelayGroup(profileID string, config RelayChainConfig) error {
 		}
 	}
 	a.appendLog("info", "relay chain group added: "+config.Name)
+	a.emitStateChanged()
+	return nil
+}
+
+func (a *App) GetProfileProxyGroups(profileID string) ([]string, error) {
+	a.mu.Lock()
+	profile, ok := a.profileByIDLocked(profileID)
+	a.mu.Unlock()
+	if !ok {
+		return nil, errors.New("profile not found")
+	}
+	data, err := os.ReadFile(profile.Path)
+	if err != nil {
+		return nil, err
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return nil, fmt.Errorf("parse profile YAML: %w", err)
+	}
+	root := yamlRootMapping(&doc)
+	if root == nil {
+		return []string{}, nil
+	}
+	groups := yamlMappingValue(root, "proxy-groups")
+	if groups == nil || groups.Kind != yaml.SequenceNode {
+		return []string{}, nil
+	}
+	seen := make(map[string]bool)
+	names := make([]string, 0, len(groups.Content))
+	for _, item := range groups.Content {
+		if item.Kind != yaml.MappingNode {
+			continue
+		}
+		name := strings.TrimSpace(yamlScalarString(yamlMappingValue(item, "name")))
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		names = append(names, name)
+	}
+	return names, nil
+}
+
+func (a *App) GetCustomNodeGroupMembers(profileID string) (map[string][]string, error) {
+	a.mu.Lock()
+	_, ok := a.profileByIDLocked(profileID)
+	a.mu.Unlock()
+	if !ok {
+		return nil, errors.New("profile not found")
+	}
+	entry, err := a.readCustomNodes(profileID)
+	if err != nil {
+		return nil, err
+	}
+	result := make(map[string][]string)
+	for g, members := range entry.GroupMembers {
+		for _, m := range members {
+			result[g] = appendUniqueString(result[g], m)
+		}
+	}
+	for _, c := range entry.RelayChains {
+		chainProxyName := c.Name + "-chain"
+		for _, g := range c.TargetGroups {
+			result[g] = appendUniqueString(result[g], chainProxyName)
+		}
+	}
+	return result, nil
+}
+
+func (a *App) AddProxyToGroup(profileID string, groupName string, proxyName string) error {
+	groupName = strings.TrimSpace(groupName)
+	proxyName = strings.TrimSpace(proxyName)
+	if groupName == "" || proxyName == "" {
+		return errors.New("group name and proxy name are required")
+	}
+	a.mu.Lock()
+	_, ok := a.profileByIDLocked(profileID)
+	running := a.coreRunningLocked()
+	activeProfileID := a.store.ActiveProfileID
+	a.mu.Unlock()
+	if !ok {
+		return errors.New("profile not found")
+	}
+	entry, err := a.readCustomNodes(profileID)
+	if err != nil {
+		return fmt.Errorf("read custom nodes: %w", err)
+	}
+	resolved := resolveCustomProxyName(entry, proxyName)
+	previous := cloneCustomNodeEntry(entry)
+	a.materializeGroupMembers(profileID, &entry)
+	entry.GroupMembers[groupName] = appendUniqueString(entry.GroupMembers[groupName], resolved)
+	if err := a.writeCustomNodes(profileID, entry); err != nil {
+		return fmt.Errorf("write custom nodes: %w", err)
+	}
+	if running && activeProfileID == profileID {
+		if err := a.reloadActiveRuntimeConfig(); err != nil {
+			a.appendLog("warn", "reload after adding proxy to group failed: "+err.Error())
+			_ = a.writeCustomNodes(profileID, previous)
+			return fmt.Errorf("add proxy to group failed: %w", err)
+		}
+	}
+	a.appendLog("info", fmt.Sprintf("proxy %q added to group %q", resolved, groupName))
+	a.emitStateChanged()
+	return nil
+}
+
+func (a *App) RemoveProxyFromGroup(profileID string, groupName string, proxyName string) error {
+	groupName = strings.TrimSpace(groupName)
+	proxyName = strings.TrimSpace(proxyName)
+	if groupName == "" || proxyName == "" {
+		return errors.New("group name and proxy name are required")
+	}
+	a.mu.Lock()
+	_, ok := a.profileByIDLocked(profileID)
+	running := a.coreRunningLocked()
+	activeProfileID := a.store.ActiveProfileID
+	a.mu.Unlock()
+	if !ok {
+		return errors.New("profile not found")
+	}
+	entry, err := a.readCustomNodes(profileID)
+	if err != nil {
+		return fmt.Errorf("read custom nodes: %w", err)
+	}
+	resolved := resolveCustomProxyName(entry, proxyName)
+	previous := cloneCustomNodeEntry(entry)
+	a.materializeGroupMembers(profileID, &entry)
+	next := removeStringItem(removeStringItem(entry.GroupMembers[groupName], resolved), proxyName)
+	if len(next) == 0 {
+		delete(entry.GroupMembers, groupName)
+	} else {
+		entry.GroupMembers[groupName] = next
+	}
+	for i := range entry.RelayChains {
+		if entry.RelayChains[i].Name == proxyName || entry.RelayChains[i].Name+"-chain" == resolved {
+			entry.RelayChains[i].TargetGroups = removeStringItem(entry.RelayChains[i].TargetGroups, groupName)
+		}
+	}
+	if err := a.writeCustomNodes(profileID, entry); err != nil {
+		return fmt.Errorf("write custom nodes: %w", err)
+	}
+	if running && activeProfileID == profileID {
+		if err := a.reloadActiveRuntimeConfig(); err != nil {
+			a.appendLog("warn", "reload after removing proxy from group failed: "+err.Error())
+			_ = a.writeCustomNodes(profileID, previous)
+			return fmt.Errorf("remove proxy from group failed: %w", err)
+		}
+	}
+	a.appendLog("info", fmt.Sprintf("proxy %q removed from group %q", resolved, groupName))
+	a.emitStateChanged()
+	return nil
+}
+
+func (a *App) SetProxyTargetGroups(profileID string, proxyName string, targetGroups []string) error {
+	proxyName = strings.TrimSpace(proxyName)
+	if proxyName == "" {
+		return errors.New("proxy name is required")
+	}
+	a.mu.Lock()
+	_, ok := a.profileByIDLocked(profileID)
+	running := a.coreRunningLocked()
+	activeProfileID := a.store.ActiveProfileID
+	a.mu.Unlock()
+	if !ok {
+		return errors.New("profile not found")
+	}
+	entry, err := a.readCustomNodes(profileID)
+	if err != nil {
+		return fmt.Errorf("read custom nodes: %w", err)
+	}
+	resolved := resolveCustomProxyName(entry, proxyName)
+	targets := uniqueStrings(nonEmptyStrings(targetGroups))
+	targetSet := make(map[string]bool, len(targets))
+	for _, g := range targets {
+		targetSet[g] = true
+	}
+	previous := cloneCustomNodeEntry(entry)
+	a.materializeGroupMembers(profileID, &entry)
+	for g, members := range entry.GroupMembers {
+		if !targetSet[g] {
+			next := removeStringItem(removeStringItem(members, resolved), proxyName)
+			if len(next) == 0 {
+				delete(entry.GroupMembers, g)
+			} else {
+				entry.GroupMembers[g] = next
+			}
+		}
+	}
+	for _, g := range targets {
+		entry.GroupMembers[g] = appendUniqueString(entry.GroupMembers[g], resolved)
+	}
+	for i := range entry.RelayChains {
+		if entry.RelayChains[i].Name == proxyName || entry.RelayChains[i].Name+"-chain" == resolved {
+			entry.RelayChains[i].TargetGroups = targets
+		}
+	}
+	if err := a.writeCustomNodes(profileID, entry); err != nil {
+		return fmt.Errorf("write custom nodes: %w", err)
+	}
+	if running && activeProfileID == profileID {
+		if err := a.reloadActiveRuntimeConfig(); err != nil {
+			a.appendLog("warn", "reload after setting proxy target groups failed: "+err.Error())
+			_ = a.writeCustomNodes(profileID, previous)
+			return fmt.Errorf("update target groups failed: %w", err)
+		}
+	}
+	a.appendLog("info", fmt.Sprintf("updated target groups for %q: %v", resolved, targets))
+	a.emitStateChanged()
+	return nil
+}
+
+func (a *App) SetGroupCustomProxies(profileID string, groupName string, proxyNames []string) error {
+	groupName = strings.TrimSpace(groupName)
+	if groupName == "" {
+		return errors.New("group name is required")
+	}
+	a.mu.Lock()
+	_, ok := a.profileByIDLocked(profileID)
+	running := a.coreRunningLocked()
+	activeProfileID := a.store.ActiveProfileID
+	a.mu.Unlock()
+	if !ok {
+		return errors.New("profile not found")
+	}
+	entry, err := a.readCustomNodes(profileID)
+	if err != nil {
+		return fmt.Errorf("read custom nodes: %w", err)
+	}
+	resolvedList := make([]string, 0, len(proxyNames))
+	resolvedSet := make(map[string]bool, len(proxyNames))
+	for _, raw := range proxyNames {
+		name := resolveCustomProxyName(entry, raw)
+		if name == "" || resolvedSet[name] {
+			continue
+		}
+		resolvedSet[name] = true
+		resolvedList = append(resolvedList, name)
+	}
+	previous := cloneCustomNodeEntry(entry)
+	a.materializeGroupMembers(profileID, &entry)
+	if len(resolvedList) == 0 {
+		delete(entry.GroupMembers, groupName)
+	} else {
+		entry.GroupMembers[groupName] = resolvedList
+	}
+	for i := range entry.RelayChains {
+		chainProxyName := entry.RelayChains[i].Name + "-chain"
+		if resolvedSet[chainProxyName] {
+			entry.RelayChains[i].TargetGroups = appendUniqueString(entry.RelayChains[i].TargetGroups, groupName)
+		} else {
+			entry.RelayChains[i].TargetGroups = removeStringItem(entry.RelayChains[i].TargetGroups, groupName)
+		}
+	}
+	if err := a.writeCustomNodes(profileID, entry); err != nil {
+		return fmt.Errorf("write custom nodes: %w", err)
+	}
+	if running && activeProfileID == profileID {
+		if err := a.reloadActiveRuntimeConfig(); err != nil {
+			a.appendLog("warn", "reload after updating group custom proxies failed: "+err.Error())
+			_ = a.writeCustomNodes(profileID, previous)
+			return fmt.Errorf("update group proxies failed: %w", err)
+		}
+	}
+	a.appendLog("info", fmt.Sprintf("updated custom proxies for group %q: %v", groupName, resolvedList))
+	a.emitStateChanged()
 	return nil
 }
 
@@ -3440,36 +3858,98 @@ func mergeCustomNodesIntoYAML(root *yaml.Node, entry CustomNodeEntry) {
 		}
 	}
 
-	// Append custom nodes and relay chain proxies into existing select proxy groups
-	// so users can route traffic through them directly without manually editing rules.
-	injectableNames := make([]string, 0, len(chainNames)+len(customNames))
-	injectableNames = append(injectableNames, chainNames...)
-	injectableNames = append(injectableNames, customNames...)
-	if len(injectableNames) > 0 {
+	// Build explicit group membership map from entry.GroupMembers and chain.TargetGroups.
+	explicitMembers := make(map[string][]string)
+	hasExplicit := entry.GroupMembers != nil
+	for gname, members := range entry.GroupMembers {
+		gname = strings.TrimSpace(gname)
+		if gname == "" {
+			continue
+		}
+		for _, m := range members {
+			resolved := resolveCustomProxyName(entry, m)
+			if resolved != "" {
+				explicitMembers[gname] = appendUniqueString(explicitMembers[gname], resolved)
+			}
+		}
+	}
+	for _, chain := range entry.RelayChains {
+		if len(chain.TargetGroups) > 0 {
+			hasExplicit = true
+		}
+		chainProxyName := chain.Name + "-chain"
+		for _, gname := range chain.TargetGroups {
+			gname = strings.TrimSpace(gname)
+			if gname != "" {
+				explicitMembers[gname] = appendUniqueString(explicitMembers[gname], chainProxyName)
+			}
+		}
+	}
+
+	// Collect proxy-provider names to avoid mihomo duplicate-provider errors when creating a proxies list.
+	providerNames := make(map[string]bool)
+	if pp := yamlMappingValue(root, "proxy-providers"); pp != nil && pp.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(pp.Content); i += 2 {
+			if name := strings.TrimSpace(pp.Content[i].Value); name != "" {
+				providerNames[name] = true
+			}
+		}
+	}
+
+	appendToGroup := func(g *yaml.Node, gname string, names []string) {
+		if len(names) == 0 || providerNames[gname] {
+			return
+		}
+		groupProxies := yamlFindOrCreateSequence(g, "proxies")
+		inGroup := make(map[string]bool, len(groupProxies.Content))
+		for _, item := range groupProxies.Content {
+			if item.Kind == yaml.ScalarNode {
+				inGroup[strings.TrimSpace(item.Value)] = true
+			}
+		}
+		for _, name := range names {
+			if name == "" || name == gname || inGroup[name] {
+				continue
+			}
+			if !existingProxyNames[name] && !existingGroupNames[name] {
+				continue
+			}
+			groupProxies.Content = append(groupProxies.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: name})
+			inGroup[name] = true
+		}
+	}
+
+	if hasExplicit {
 		for _, g := range groups.Content {
 			if g.Kind != yaml.MappingNode {
 				continue
 			}
 			gname := strings.TrimSpace(yamlScalarString(yamlMappingValue(g, "name")))
-			gtype := strings.ToLower(strings.TrimSpace(yamlScalarString(yamlMappingValue(g, "type"))))
-			if gtype != "select" || gname == "Custom" || chainGroupNameSet[gname] {
+			if gname == "" || gname == "Custom" || chainGroupNameSet[gname] {
 				continue
 			}
-			groupProxies := yamlMappingValue(g, "proxies")
-			if groupProxies == nil || groupProxies.Kind != yaml.SequenceNode {
-				continue
+			if members := explicitMembers[gname]; len(members) > 0 {
+				appendToGroup(g, gname, members)
 			}
-			inGroup := make(map[string]bool, len(groupProxies.Content))
-			for _, item := range groupProxies.Content {
-				if item.Kind == yaml.ScalarNode {
-					inGroup[strings.TrimSpace(item.Value)] = true
+		}
+	} else {
+		// Legacy default when no explicit group membership has been configured:
+		// append custom nodes and relay chain proxies into existing select proxy groups
+		// (including groups backed by `use:` or `include-all`).
+		injectableNames := make([]string, 0, len(chainNames)+len(customNames))
+		injectableNames = append(injectableNames, chainNames...)
+		injectableNames = append(injectableNames, customNames...)
+		if len(injectableNames) > 0 {
+			for _, g := range groups.Content {
+				if g.Kind != yaml.MappingNode {
+					continue
 				}
-			}
-			for _, name := range injectableNames {
-				if !inGroup[name] {
-					groupProxies.Content = append(groupProxies.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: name})
-					inGroup[name] = true
+				gname := strings.TrimSpace(yamlScalarString(yamlMappingValue(g, "name")))
+				gtype := strings.ToLower(strings.TrimSpace(yamlScalarString(yamlMappingValue(g, "type"))))
+				if gtype != "select" || gname == "Custom" || chainGroupNameSet[gname] {
+					continue
 				}
+				appendToGroup(g, gname, injectableNames)
 			}
 		}
 	}

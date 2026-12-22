@@ -239,6 +239,7 @@ export type RelayChainConfig = {
     name: string;
     node1: string;
     node2: string;
+    targetGroups?: string[];
 };
 
 export const emptySubscriptionInfo: SubscriptionInfo = {

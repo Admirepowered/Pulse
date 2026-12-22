@@ -1,9 +1,10 @@
 package com.admirepowered.pulse.ui.screens
 
 import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,32 +13,35 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.ArrowDownward
-import androidx.compose.material.icons.filled.ArrowDropDown
-import androidx.compose.material.icons.filled.ArrowUpward
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.LibraryAdd
-import androidx.compose.material.icons.filled.ContentPaste
-import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.Save
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.UploadFile
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.ArrowDropDown
+import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.LibraryAdd
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Sort
+import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -46,20 +50,28 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.admirepowered.pulse.ui.CustomRuleItem
+import com.admirepowered.pulse.ui.components.PulseCard
+import com.admirepowered.pulse.ui.components.PulseCollapsibleSearchBar
+import com.admirepowered.pulse.ui.components.PulseEmptyStateCard
+import com.admirepowered.pulse.ui.components.PulseSubScreenHeader
+import com.admirepowered.pulse.ui.theme.PulseThemeTokens
 
-private val ruleTypes = listOf(
+private val customRuleTypes = listOf(
     "DOMAIN",
     "DOMAIN-SUFFIX",
     "DOMAIN-KEYWORD",
@@ -90,20 +102,16 @@ fun CustomRulesScreen(
     onShare: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var query by remember { mutableStateOf("") }
-    var selectedType by remember { mutableStateOf("全部") }
-    var selectedPolicy by remember { mutableStateOf("全部策略") }
+    var query by rememberSaveable { mutableStateOf("") }
+    var searchOpen by rememberSaveable { mutableStateOf(false) }
     var deletingRule by remember { mutableStateOf<Pair<Int, CustomRuleItem>?>(null) }
+    var moreMenuExpanded by remember { mutableStateOf(false) }
+
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
-    val types = remember(rules) {
-        listOf("全部") + rules.map { it.type.ifBlank { "MATCH" } }.distinct().sorted()
-    }
-    val policyFilters = remember(rules, policies) {
-        val fromRules = rules.map { it.proxy.ifBlank { "DIRECT" } }
-        listOf("全部策略") + (fromRules + policies).filter { it.isNotBlank() }.distinct().sorted()
-    }
-    val queryMatchedRules = remember(rules, query) {
+    val palette = PulseThemeTokens.colors
+
+    val filteredRules = remember(rules, query) {
         val keyword = query.trim().lowercase()
         rules.mapIndexed { index, rule -> index to rule }
             .filter { (_, rule) ->
@@ -112,37 +120,7 @@ fun CustomRulesScreen(
                         .any { it.lowercase().contains(keyword) }
             }
     }
-    val typeFilterCounts = remember(queryMatchedRules) {
-        types.associateWith { type ->
-            if (type == "全部") queryMatchedRules.size else queryMatchedRules.count { (_, rule) ->
-                rule.type.ifBlank { "MATCH" } == type
-            }
-        }
-    }
-    val typeMatchedRules = remember(queryMatchedRules, selectedType) {
-        queryMatchedRules.filter { (_, rule) ->
-            selectedType == "全部" || rule.type.ifBlank { "MATCH" } == selectedType
-        }
-    }
-    val policyFilterCounts = remember(typeMatchedRules) {
-        policyFilters.associateWith { policy ->
-            if (policy == "全部策略") typeMatchedRules.size else typeMatchedRules.count { (_, rule) ->
-                rule.proxy.ifBlank { "DIRECT" } == policy
-            }
-        }
-    }
-    val filteredRules = remember(typeMatchedRules, selectedPolicy) {
-        typeMatchedRules.filter { (_, rule) ->
-            selectedPolicy == "全部策略" || rule.proxy.ifBlank { "DIRECT" } == selectedPolicy
-        }
-    }
-    val hasActiveFilters = query.isNotBlank() ||
-        selectedType != "全部" ||
-        selectedPolicy != "全部策略"
-    LaunchedEffect(types, policyFilters) {
-        if (selectedType !in types) selectedType = "全部"
-        if (selectedPolicy !in policyFilters) selectedPolicy = "全部策略"
-    }
+
     fun applyQuickSort(sortMode: CustomRuleSortMode) {
         val targetOrder = sortMode.sort(rules)
         val currentOrder = rules.indices.toMutableList()
@@ -155,13 +133,12 @@ fun CustomRulesScreen(
             }
         }
     }
+
     deletingRule?.let { (index, rule) ->
         AlertDialog(
             onDismissRequest = { deletingRule = null },
             title = { Text("删除自定义规则") },
-            text = {
-                Text("确定删除第 ${index + 1} 条规则「${rule.toRuleText()}」吗？")
-            },
+            text = { Text("确定删除第 ${index + 1} 条规则「${rule.toRuleText()}」吗？") },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -169,238 +146,426 @@ fun CustomRulesScreen(
                         deletingRule = null
                     },
                 ) {
-                    Text("删除")
+                    Text("删除", color = palette.danger)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { deletingRule = null }) {
-                    Text("取消")
-                }
+                TextButton(onClick = { deletingRule = null }) { Text("取消") }
             },
         )
     }
-    LazyColumn(
-        modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        item {
-            Row(
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+
+    Box(modifier = modifier.fillMaxSize()) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            PulseSubScreenHeader(
+                title = "自定义规则",
+                subtitle = "保存后会优先注入到订阅规则之前",
+                badge = "${rules.size}",
+                onBack = onBack,
             ) {
-                IconButton(onClick = onBack) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回规则")
-                }
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("自定义规则", style = MaterialTheme.typography.headlineSmall)
-                    Text(
-                        "保存后会注入到订阅规则之前",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.secondary,
+                IconButton(
+                    onClick = {
+                        if (searchOpen && query.isNotBlank()) query = "" else searchOpen = !searchOpen
+                    },
+                ) {
+                    Icon(
+                        imageVector = if (searchOpen) Icons.Rounded.Close else Icons.Rounded.Search,
+                        contentDescription = "搜索规则",
                     )
                 }
                 if (saving) {
-                    CircularProgressIndicator(strokeWidth = 2.dp)
+                    CircularProgressIndicator(
+                        modifier = Modifier
+                            .padding(horizontal = 8.dp)
+                            .size(18.dp),
+                        strokeWidth = 2.dp,
+                    )
                 } else {
-                    IconButton(
-                        onClick = {
-                            clipboard.setText(AnnotatedString(filteredRules.map { it.second }.toClipboardText()))
-                            Toast.makeText(context, "自定义规则已复制", Toast.LENGTH_SHORT).show()
-                        },
-                        enabled = !loading && filteredRules.isNotEmpty(),
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable(enabled = !loading, onClick = onSave),
                     ) {
-                        Icon(Icons.Filled.ContentCopy, contentDescription = "复制自定义规则")
-                    }
-                    IconButton(
-                        onClick = { onShare(filteredRules.map { it.second }.toClipboardText()) },
-                        enabled = !loading && filteredRules.isNotEmpty(),
-                    ) {
-                        Icon(Icons.Filled.Share, contentDescription = "分享自定义规则")
-                    }
-                    IconButton(
-                        onClick = { onExportFile(filteredRules.map { it.second }.toClipboardText()) },
-                        enabled = !loading && filteredRules.isNotEmpty(),
-                    ) {
-                        Icon(Icons.Filled.Download, contentDescription = "导出自定义规则")
-                    }
-                    IconButton(
-                        onClick = {
-                            onImportText(clipboard.getText()?.text.orEmpty())
-                        },
-                        enabled = !loading,
-                    ) {
-                        Icon(Icons.Filled.ContentPaste, contentDescription = "从剪贴板导入规则")
-                    }
-                    IconButton(
-                        onClick = onImportFile,
-                        enabled = !loading,
-                    ) {
-                        Icon(Icons.Filled.UploadFile, contentDescription = "从文件导入规则")
-                    }
-                    IconButton(onClick = onSave, enabled = !loading) {
-                        Icon(Icons.Filled.Save, contentDescription = "保存自定义规则")
-                    }
-                }
-            }
-        }
-        if (message.isNotBlank()) {
-            item {
-                Text(
-                    message,
-                    modifier = Modifier.padding(horizontal = 20.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.secondary,
-                )
-            }
-        }
-        item {
-            OutlinedTextField(
-                value = query,
-                onValueChange = { query = it },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp),
-                singleLine = true,
-                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
-                trailingIcon = {
-                    if (query.isNotBlank()) {
-                        IconButton(onClick = { query = "" }) {
-                            Icon(Icons.Filled.Close, contentDescription = "清空搜索")
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                Icons.Rounded.Save,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = "保存",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onPrimary,
+                            )
                         }
                     }
-                },
-                placeholder = { Text("搜索类型、内容、策略") },
-                supportingText = { Text("${filteredRules.size}/${rules.size}") },
+                }
+                Box {
+                    IconButton(onClick = { moreMenuExpanded = true }) {
+                        Icon(Icons.Rounded.MoreVert, contentDescription = "更多操作")
+                    }
+                    DropdownMenu(
+                        expanded = moreMenuExpanded,
+                        onDismissRequest = { moreMenuExpanded = false },
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("从剪贴板导入") },
+                            leadingIcon = { Icon(Icons.Rounded.ContentPaste, contentDescription = null) },
+                            enabled = !loading && !saving,
+                            onClick = {
+                                moreMenuExpanded = false
+                                onImportText(clipboard.getText()?.text.orEmpty())
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("从文件导入") },
+                            leadingIcon = { Icon(Icons.Rounded.UploadFile, contentDescription = null) },
+                            enabled = !loading && !saving,
+                            onClick = {
+                                moreMenuExpanded = false
+                                onImportFile()
+                            },
+                        )
+                        HorizontalDivider()
+                        DropdownMenuItem(
+                            text = { Text("复制全部规则") },
+                            leadingIcon = { Icon(Icons.Rounded.ContentCopy, contentDescription = null) },
+                            enabled = filteredRules.isNotEmpty(),
+                            onClick = {
+                                moreMenuExpanded = false
+                                clipboard.setText(AnnotatedString(filteredRules.map { it.second }.toClipboardText()))
+                                Toast.makeText(context, "自定义规则已复制", Toast.LENGTH_SHORT).show()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("分享规则") },
+                            leadingIcon = { Icon(Icons.Rounded.Share, contentDescription = null) },
+                            enabled = filteredRules.isNotEmpty(),
+                            onClick = {
+                                moreMenuExpanded = false
+                                onShare(filteredRules.map { it.second }.toClipboardText())
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("导出规则") },
+                            leadingIcon = { Icon(Icons.Rounded.Download, contentDescription = null) },
+                            enabled = filteredRules.isNotEmpty(),
+                            onClick = {
+                                moreMenuExpanded = false
+                                onExportFile(filteredRules.map { it.second }.toClipboardText())
+                            },
+                        )
+                        if (rules.size > 1) {
+                            HorizontalDivider()
+                            CustomRuleSortMode.entries.forEach { mode ->
+                                DropdownMenuItem(
+                                    text = { Text(mode.label) },
+                                    leadingIcon = { Icon(Icons.Rounded.Sort, contentDescription = null) },
+                                    enabled = !loading && !saving,
+                                    onClick = {
+                                        moreMenuExpanded = false
+                                        applyQuickSort(mode)
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            PulseCollapsibleSearchBar(
+                visible = searchOpen,
+                query = query,
+                onQueryChange = { query = it },
+                placeholder = "搜索类型、内容或策略",
             )
+
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 92.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (message.isNotBlank()) {
+                    item {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = palette.tonalBlock,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.mutedText,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            )
+                        }
+                    }
+                }
+                if (loading) {
+                    item {
+                        Box(modifier = Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator()
+                        }
+                    }
+                }
+                if (!loading && filteredRules.isEmpty()) {
+                    item {
+                        PulseEmptyStateCard(
+                            title = if (rules.isEmpty()) "暂无自定义规则" else "没有匹配的自定义规则",
+                            subtitle = if (rules.isEmpty()) "点击右下角 + 添加自定义分流规则" else null,
+                        )
+                    }
+                }
+                itemsIndexed(filteredRules, key = { _, item -> item.second.id }) { _, item ->
+                    val index = item.first
+                    val rule = item.second
+                    RuleEditorCard(
+                        index = index,
+                        rule = rule,
+                        policies = policies,
+                        canMoveUp = index > 0,
+                        canMoveDown = index < rules.lastIndex,
+                        onUpdate = { onUpdate(index, it) },
+                        onDuplicate = { onDuplicate(index) },
+                        onMoveUp = { onMove(index, index - 1) },
+                        onMoveDown = { onMove(index, index + 1) },
+                        onDelete = { deletingRule = index to rule },
+                    )
+                }
+            }
         }
-        item {
+
+        FloatingActionButton(
+            onClick = onAdd,
+            shape = RoundedCornerShape(18.dp),
+            containerColor = MaterialTheme.colorScheme.primary,
+            contentColor = MaterialTheme.colorScheme.onPrimary,
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 18.dp, bottom = 18.dp),
+        ) {
+            Icon(Icons.Rounded.Add, contentDescription = "添加规则", modifier = Modifier.size(26.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun RuleEditorCard(
+    index: Int,
+    rule: CustomRuleItem,
+    policies: List<String>,
+    canMoveUp: Boolean,
+    canMoveDown: Boolean,
+    onUpdate: (CustomRuleItem) -> Unit,
+    onDuplicate: () -> Unit,
+    onMoveUp: () -> Unit,
+    onMoveDown: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    var menuExpanded by remember(rule.id) { mutableStateOf(false) }
+    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
+    val palette = PulseThemeTokens.colors
+
+    PulseCard(shape = RoundedCornerShape(20.dp)) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
             Row(
                 modifier = Modifier
-                    .padding(horizontal = 20.dp)
-                    .horizontalScroll(rememberScrollState()),
+                    .fillMaxWidth()
+                    .combinedClickable(onClick = {}, onLongClick = { menuExpanded = true }),
+                verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                FilterChip(
-                    selected = false,
-                    onClick = {
-                        query = ""
-                        selectedType = "全部"
-                        selectedPolicy = "全部策略"
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+                ) {
+                    Text(
+                        text = "#${index + 1}",
+                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                    )
+                }
+                TonalDropdownPill(
+                    value = rule.type,
+                    options = customRuleTypes,
+                    onChoose = { type ->
+                        onUpdate(rule.copy(type = type, payload = if (type == "MATCH") "" else rule.payload))
                     },
-                    enabled = hasActiveFilters,
-                    label = { Text("重置筛选") },
+                    modifier = Modifier.weight(1f),
                 )
-            }
-        }
-        item {
-            Row(
-                modifier = Modifier
-                    .padding(horizontal = 20.dp)
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                types.forEach { type ->
-                    FilterChip(
-                        selected = selectedType == type,
-                        onClick = { selectedType = type },
-                        label = { Text("$type ${typeFilterCounts[type] ?: 0}") },
+                IconButton(onClick = onMoveUp, enabled = canMoveUp, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Rounded.ArrowUpward, contentDescription = "上移", modifier = Modifier.size(18.dp))
+                }
+                IconButton(onClick = onMoveDown, enabled = canMoveDown, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Rounded.ArrowDownward, contentDescription = "下移", modifier = Modifier.size(18.dp))
+                }
+                IconButton(onClick = onDelete, modifier = Modifier.size(32.dp)) {
+                    Icon(
+                        Icons.Rounded.DeleteOutline,
+                        contentDescription = "删除",
+                        tint = palette.danger,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                    DropdownMenuItem(
+                        text = { Text("复制规则") },
+                        leadingIcon = { Icon(Icons.Rounded.ContentCopy, contentDescription = null) },
+                        onClick = {
+                            menuExpanded = false
+                            clipboard.setText(AnnotatedString(rule.toRuleText()))
+                            Toast.makeText(context, "自定义规则已复制", Toast.LENGTH_SHORT).show()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("复制为新规则") },
+                        leadingIcon = { Icon(Icons.Rounded.LibraryAdd, contentDescription = null) },
+                        onClick = {
+                            menuExpanded = false
+                            onDuplicate()
+                        },
                     )
                 }
             }
-        }
-        item {
-            Row(
-                modifier = Modifier
-                    .padding(horizontal = 20.dp)
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                policyFilters.forEach { policy ->
-                    FilterChip(
-                        selected = selectedPolicy == policy,
-                        onClick = { selectedPolicy = policy },
-                        label = { Text("$policy ${policyFilterCounts[policy] ?: 0}") },
-                    )
-                }
-            }
-        }
-        item {
-            Row(
-                modifier = Modifier
-                    .padding(horizontal = 20.dp)
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                CustomRuleSortMode.entries.forEach { item ->
-                    FilterChip(
-                        selected = false,
-                        onClick = { applyQuickSort(item) },
-                        enabled = rules.size > 1 && !loading && !saving,
-                        label = { Text(item.label) },
-                    )
-                }
-            }
-        }
-        if (loading) {
-            item {
-                CircularProgressIndicator(modifier = Modifier.padding(horizontal = 20.dp))
-            }
-        }
-        if (!loading && filteredRules.isEmpty()) {
-            item {
-                Text(
-                    if (rules.isEmpty()) "暂无自定义规则" else "没有匹配的自定义规则",
-                    modifier = Modifier.padding(horizontal = 20.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.secondary,
-                )
-            }
-        }
-        itemsIndexed(filteredRules, key = { _, item -> item.second.id }) { _, item ->
-            val index = item.first
-            val rule = item.second
-            RuleEditorRow(
-                index = index,
-                rule = rule,
-                policies = policies,
-                canMoveUp = index > 0,
-                canMoveDown = index < rules.lastIndex,
-                onUpdate = { onUpdate(index, it) },
-                onDuplicate = { onDuplicate(index) },
-                onMoveUp = { onMove(index, index - 1) },
-                onMoveDown = { onMove(index, index + 1) },
-                onFilterType = { selectedType = rule.type.ifBlank { "MATCH" } },
-                onFilterPolicy = { selectedPolicy = rule.proxy.ifBlank { "DIRECT" } },
-                onDelete = { deletingRule = index to rule },
+
+            OutlinedTextField(
+                value = rule.payload,
+                onValueChange = { onUpdate(rule.copy(payload = it)) },
+                enabled = rule.type != "MATCH",
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                label = { Text(if (rule.type == "MATCH") "MATCH 无需内容" else "匹配内容") },
+                placeholder = { Text("example.com / 1.1.1.0/24 / cn") },
             )
-        }
-        item {
-            FilledIconButton(
-                onClick = onAdd,
-                modifier = Modifier.padding(horizontal = 20.dp),
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Icon(Icons.Filled.Add, contentDescription = "添加规则")
+                TonalDropdownPill(
+                    value = rule.proxy,
+                    options = policies.ifEmpty { listOf("DIRECT", "REJECT") },
+                    onChoose = { onUpdate(rule.copy(proxy = it)) },
+                    modifier = Modifier.weight(1f),
+                )
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (rule.noResolve) {
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                    } else {
+                        palette.tonalBlock
+                    },
+                    border = if (rule.noResolve) {
+                        BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
+                    } else {
+                        null
+                    },
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { onUpdate(rule.copy(noResolve = !rule.noResolve)) },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (rule.noResolve) {
+                            Icon(
+                                Icons.Rounded.Check,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(14.dp),
+                            )
+                        }
+                        Text(
+                            text = "no-resolve",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (rule.noResolve) MaterialTheme.colorScheme.primary else palette.mutedText,
+                        )
+                    }
+                }
             }
         }
     }
 }
 
-private fun List<CustomRuleItem>.toClipboardText(): String {
-    return joinToString("\n") { rule -> rule.toRuleText() }
+@Composable
+private fun TonalDropdownPill(
+    value: String,
+    options: List<String>,
+    onChoose: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val palette = PulseThemeTokens.colors
+    Box(modifier = modifier) {
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = palette.tonalBlock,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .clickable { expanded = true },
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = value.ifBlank { options.firstOrNull().orEmpty() },
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Icon(
+                    Icons.Rounded.ArrowDropDown,
+                    contentDescription = null,
+                    tint = palette.mutedText,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            options.forEach { option ->
+                DropdownMenuItem(
+                    text = { Text(option) },
+                    onClick = {
+                        expanded = false
+                        onChoose(option)
+                    },
+                )
+            }
+        }
+    }
 }
+
+private fun List<CustomRuleItem>.toClipboardText(): String = joinToString("\n") { it.toRuleText() }
 
 private fun CustomRuleItem.toRuleText(): String {
     return buildList {
         add(type.ifBlank { "MATCH" })
-        if (type != "MATCH" && payload.isNotBlank()) {
-            add(payload)
-        }
+        if (type != "MATCH" && payload.isNotBlank()) add(payload)
         add(proxy.ifBlank { "DIRECT" })
-        if (noResolve) {
-            add("no-resolve")
-        }
+        if (noResolve) add("no-resolve")
     }.joinToString(",")
 }
 
@@ -426,186 +591,4 @@ private fun CustomRuleSortMode.sort(rules: List<CustomRuleItem>): List<Int> {
             },
         )
         .map { it.first }
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun RuleEditorRow(
-    index: Int,
-    rule: CustomRuleItem,
-    policies: List<String>,
-    canMoveUp: Boolean,
-    canMoveDown: Boolean,
-    onUpdate: (CustomRuleItem) -> Unit,
-    onDuplicate: () -> Unit,
-    onMoveUp: () -> Unit,
-    onMoveDown: () -> Unit,
-    onFilterType: () -> Unit,
-    onFilterPolicy: () -> Unit,
-    onDelete: () -> Unit,
-) {
-    var menuExpanded by remember(rule.id) { mutableStateOf(false) }
-    val clipboard = LocalClipboardManager.current
-    val context = LocalContext.current
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 12.dp),
-        shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.surface,
-    ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Row(
-                modifier = Modifier.combinedClickable(
-                    onClick = {},
-                    onLongClick = { menuExpanded = true },
-                ),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text("#${index + 1}", style = MaterialTheme.typography.labelLarge)
-                ChoiceButton(
-                    value = rule.type,
-                    options = ruleTypes,
-                    modifier = Modifier.weight(1f),
-                    onChoose = { type ->
-                        onUpdate(rule.copy(type = type, payload = if (type == "MATCH") "" else rule.payload))
-                    },
-                )
-                IconButton(onClick = onMoveUp, enabled = canMoveUp) {
-                    Icon(Icons.Filled.ArrowUpward, contentDescription = "上移")
-                }
-                IconButton(onClick = onMoveDown, enabled = canMoveDown) {
-                    Icon(Icons.Filled.ArrowDownward, contentDescription = "下移")
-                }
-                IconButton(onClick = onDelete) {
-                    Icon(Icons.Filled.Delete, contentDescription = "删除")
-                }
-                DropdownMenu(
-                    expanded = menuExpanded,
-                    onDismissRequest = { menuExpanded = false },
-                ) {
-                    DropdownMenuItem(
-                        text = { Text("复制规则") },
-                        leadingIcon = { Icon(Icons.Filled.ContentCopy, contentDescription = null) },
-                        onClick = {
-                            menuExpanded = false
-                            clipboard.setText(AnnotatedString(rule.toRuleText()))
-                            Toast.makeText(context, "自定义规则已复制", Toast.LENGTH_SHORT).show()
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("复制为新规则") },
-                        leadingIcon = { Icon(Icons.Filled.LibraryAdd, contentDescription = null) },
-                        onClick = {
-                            menuExpanded = false
-                            onDuplicate()
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("上移") },
-                        leadingIcon = { Icon(Icons.Filled.ArrowUpward, contentDescription = null) },
-                        enabled = canMoveUp,
-                        onClick = {
-                            menuExpanded = false
-                            onMoveUp()
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("下移") },
-                        leadingIcon = { Icon(Icons.Filled.ArrowDownward, contentDescription = null) },
-                        enabled = canMoveDown,
-                        onClick = {
-                            menuExpanded = false
-                            onMoveDown()
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("筛选同类型") },
-                        leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
-                        onClick = {
-                            menuExpanded = false
-                            onFilterType()
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("筛选同策略") },
-                        leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
-                        onClick = {
-                            menuExpanded = false
-                            onFilterPolicy()
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("删除") },
-                        leadingIcon = { Icon(Icons.Filled.Delete, contentDescription = null) },
-                        onClick = {
-                            menuExpanded = false
-                            onDelete()
-                        },
-                    )
-                }
-            }
-            OutlinedTextField(
-                value = rule.payload,
-                onValueChange = { onUpdate(rule.copy(payload = it)) },
-                enabled = rule.type != "MATCH",
-                modifier = Modifier.fillMaxWidth(),
-                singleLine = true,
-                label = { Text(if (rule.type == "MATCH") "MATCH 无需内容" else "规则内容") },
-                placeholder = { Text("example.com / 1.1.1.0/24 / cn") },
-            )
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                ChoiceButton(
-                    value = rule.proxy,
-                    options = policies.ifEmpty { listOf("DIRECT", "REJECT") },
-                    modifier = Modifier.weight(1f),
-                    onChoose = { onUpdate(rule.copy(proxy = it)) },
-                )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(
-                        checked = rule.noResolve,
-                        onCheckedChange = { onUpdate(rule.copy(noResolve = it)) },
-                    )
-                    Text("no-resolve", style = MaterialTheme.typography.bodySmall)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ChoiceButton(
-    value: String,
-    options: List<String>,
-    modifier: Modifier = Modifier,
-    onChoose: (String) -> Unit,
-) {
-    var expanded by remember { mutableStateOf(false) }
-    Box(modifier = modifier) {
-        TextButton(onClick = { expanded = true }) {
-            Text(value.ifBlank { options.firstOrNull().orEmpty() })
-            Icon(Icons.Filled.ArrowDropDown, contentDescription = null)
-        }
-        DropdownMenu(
-            expanded = expanded,
-            onDismissRequest = { expanded = false },
-        ) {
-            options.forEach { option ->
-                DropdownMenuItem(
-                    text = { Text(option) },
-                    onClick = {
-                        expanded = false
-                        onChoose(option)
-                    },
-                )
-            }
-        }
-    }
 }

@@ -2,62 +2,84 @@ package com.admirepowered.pulse.ui.screens
 
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.ContentPaste
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Route
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.WifiOff
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudQueue
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Route
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.admirepowered.pulse.ui.ProfileItem
 import com.admirepowered.pulse.ui.SubscriptionInfoItem
+import com.admirepowered.pulse.ui.components.PulseTonalIcon
+import com.admirepowered.pulse.ui.components.SelectionBadge
+import com.admirepowered.pulse.ui.components.adaptiveCardColor
+import com.admirepowered.pulse.ui.theme.PulseThemeTokens
 
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun ProfilesScreen(
     profiles: List<ProfileItem>,
@@ -85,29 +107,30 @@ fun ProfilesScreen(
 ) {
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
+    val palette = PulseThemeTokens.colors
+
     var editingProfile by remember { mutableStateOf<ProfileItem?>(null) }
     var editingUrl by remember { mutableStateOf("") }
     var renamingProfile by remember { mutableStateOf<ProfileItem?>(null) }
     var editingName by remember { mutableStateOf("") }
     var deletingProfile by remember { mutableStateOf<ProfileItem?>(null) }
     var updateAllMenuExpanded by remember { mutableStateOf(false) }
-    var query by remember { mutableStateOf("") }
-    val queryMatchedProfiles = remember(profiles, query) {
+    var showAddSheet by rememberSaveable { mutableStateOf(false) }
+    var searchOpen by rememberSaveable { mutableStateOf(false) }
+    var query by rememberSaveable { mutableStateOf("") }
+
+    val filteredProfiles = remember(profiles, query) {
         val keyword = query.trim().lowercase()
-        profiles
-            .filter { profile ->
-                keyword.isBlank() || profile.searchText().lowercase().contains(keyword)
-            }
+        profiles.filter { profile ->
+            keyword.isBlank() || profile.searchText().lowercase().contains(keyword)
+        }
     }
-    val filteredProfiles = queryMatchedProfiles
 
     deletingProfile?.let { profile ->
         AlertDialog(
             onDismissRequest = { deletingProfile = null },
             title = { Text("删除订阅") },
-            text = {
-                Text("确定删除「${profile.name}」吗？配置文件会从 Pulse 数据目录移除。")
-            },
+            text = { Text("确定删除「${profile.name}」吗？配置文件会从 Pulse 数据目录移除。") },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -115,7 +138,7 @@ fun ProfilesScreen(
                         deletingProfile = null
                     },
                 ) {
-                    Text("删除")
+                    Text("删除", color = palette.danger)
                 }
             },
             dismissButton = {
@@ -126,303 +149,570 @@ fun ProfilesScreen(
         )
     }
 
-    fun commitRename(profile: ProfileItem) {
-        val nextName = editingName.trim()
-        if (nextName.isBlank()) return
-        if (nextName != profile.name) {
-            onRenameProfile(profile.id, nextName)
-        }
-        renamingProfile = null
-        editingName = ""
-    }
-
-    fun commitProfileUrl(profile: ProfileItem) {
-        val nextUrl = editingUrl.trim()
-        if (nextUrl.isBlank()) return
-        if (nextUrl != profile.url) {
-            onUpdateProfileSource(profile.id, nextUrl)
-        }
-        editingProfile = null
-        editingUrl = ""
-    }
-
-
-    LazyColumn(
-        modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        item {
-            Row(
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    "订阅",
-                    modifier = Modifier.weight(1f),
-                    style = MaterialTheme.typography.headlineSmall,
+    renamingProfile?.let { profile ->
+        AlertDialog(
+            onDismissRequest = {
+                renamingProfile = null
+                editingName = ""
+            },
+            title = { Text("重命名订阅") },
+            text = {
+                OutlinedTextField(
+                    value = editingName,
+                    onValueChange = { editingName = it },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    label = { Text("订阅名称") },
+                    modifier = Modifier.fillMaxWidth(),
                 )
-                IconButton(
-                    onClick = onRefreshAllProfiles,
-                    enabled = profiles.any { it.url.isNotBlank() } && refreshingProfileId == null && !importBusy,
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = editingName.isNotBlank(),
+                    onClick = {
+                        val nextName = editingName.trim()
+                        if (nextName.isNotBlank() && nextName != profile.name) {
+                            onRenameProfile(profile.id, nextName)
+                        }
+                        renamingProfile = null
+                        editingName = ""
+                    },
                 ) {
-                    Icon(Icons.Filled.Refresh, contentDescription = "更新全部订阅")
+                    Text("保存")
                 }
-                IconButton(
-                    onClick = { updateAllMenuExpanded = true },
-                    enabled = profiles.any { it.url.isNotBlank() } && refreshingProfileId == null && !importBusy,
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        renamingProfile = null
+                        editingName = ""
+                    },
                 ) {
-                    Icon(Icons.Filled.MoreVert, contentDescription = "全部更新选项")
+                    Text("取消")
                 }
-                DropdownMenu(
-                    expanded = updateAllMenuExpanded,
-                    onDismissRequest = { updateAllMenuExpanded = false },
+            },
+        )
+    }
+
+    editingProfile?.let { profile ->
+        AlertDialog(
+            onDismissRequest = {
+                editingProfile = null
+                editingUrl = ""
+            },
+            title = { Text("编辑订阅 URL") },
+            text = {
+                OutlinedTextField(
+                    value = editingUrl,
+                    onValueChange = { editingUrl = it },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    label = { Text("订阅 URL") },
+                    placeholder = { Text("https://example.com/config.yaml") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = editingUrl.isNotBlank(),
+                    onClick = {
+                        val nextUrl = editingUrl.trim()
+                        if (nextUrl.isNotBlank() && nextUrl != profile.url) {
+                            onUpdateProfileSource(profile.id, nextUrl)
+                        }
+                        editingProfile = null
+                        editingUrl = ""
+                    },
                 ) {
-                    DropdownMenuItem(
-                        text = { Text("按设置更新全部") },
-                        leadingIcon = { Icon(Icons.Filled.Refresh, contentDescription = null) },
-                        onClick = {
-                            updateAllMenuExpanded = false
-                            onRefreshAllProfiles()
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("全部通过代理更新") },
-                        leadingIcon = { Icon(Icons.Filled.Route, contentDescription = null) },
-                        onClick = {
-                            updateAllMenuExpanded = false
-                            onRefreshAllProfilesWithProxy(true)
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("全部直连更新") },
-                        leadingIcon = { Icon(Icons.Filled.WifiOff, contentDescription = null) },
-                        onClick = {
-                            updateAllMenuExpanded = false
-                            onRefreshAllProfilesWithProxy(false)
-                        },
-                    )
+                    Text("保存")
                 }
-            }
-        }
-        item {
-            Row(
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        editingProfile = null
+                        editingUrl = ""
+                    },
+                ) {
+                    Text("取消")
+                }
+            },
+        )
+    }
+
+    if (showAddSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showAddSheet = false },
+            sheetState = sheetState,
+            containerColor = palette.cardSurface,
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        ) {
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
+                Text("添加订阅", style = MaterialTheme.typography.titleLarge)
                 OutlinedTextField(
                     value = importUrl,
                     onValueChange = onImportUrlChange,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
                     label = { Text("订阅 URL") },
                     placeholder = { Text("https://example.com/config.yaml") },
+                    leadingIcon = { Icon(Icons.Rounded.Link, contentDescription = null) },
                     trailingIcon = {
                         if (importUrl.isNotBlank()) {
                             IconButton(onClick = { onImportUrlChange("") }) {
-                                Icon(Icons.Filled.Close, contentDescription = "清空订阅 URL")
+                                Icon(Icons.Rounded.Close, contentDescription = "清空")
+                            }
+                        } else {
+                            IconButton(
+                                onClick = {
+                                    clipboard.getText()?.text?.trim()?.takeIf { it.isNotBlank() }?.let(onImportUrlChange)
+                                },
+                            ) {
+                                Icon(Icons.Rounded.ContentPaste, contentDescription = "粘贴")
                             }
                         }
                     },
                 )
-                FilledIconButton(
-                    onClick = onImportProfile,
-                    enabled = !importBusy,
+                Button(
+                    onClick = {
+                        onImportProfile()
+                        showAddSheet = false
+                    },
+                    enabled = importUrl.isNotBlank() && !importBusy,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp),
                 ) {
                     if (importBusy) {
-                        CircularProgressIndicator(strokeWidth = 2.dp)
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                        )
                     } else {
-                        Icon(Icons.Filled.Add, contentDescription = "导入订阅")
+                        Text("通过 URL 导入", style = MaterialTheme.typography.labelLarge)
                     }
                 }
-                IconButton(
-                    onClick = {
-                        clipboard.getText()?.text?.let(onImportClipboardProfile)
-                    },
-                    enabled = !importBusy,
+                HorizontalDivider(color = palette.subtleDivider)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Icon(Icons.Filled.ContentPaste, contentDescription = "从剪贴板导入")
+                    SheetImportOption(
+                        icon = Icons.Rounded.ContentPaste,
+                        title = "剪贴板导入",
+                        subtitle = "直接解析链接或配置",
+                        enabled = !importBusy,
+                        onClick = {
+                            val clipText = clipboard.getText()?.text
+                            if (clipText.isNullOrBlank()) {
+                                Toast.makeText(context, "剪贴板为空", Toast.LENGTH_SHORT).show()
+                            } else {
+                                onImportClipboardProfile(clipText)
+                                showAddSheet = false
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                    SheetImportOption(
+                        icon = Icons.Rounded.FolderOpen,
+                        title = "本地文件",
+                        subtitle = "选择 YAML 配置",
+                        enabled = !importBusy,
+                        onClick = {
+                            showAddSheet = false
+                            onImportProfileFile()
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
                 }
-                IconButton(
-                    onClick = onImportProfileFile,
-                    enabled = !importBusy,
-                ) {
-                    Icon(Icons.Filled.FolderOpen, contentDescription = "导入本地配置")
-                }
             }
         }
-        if (message.isNotBlank()) {
+    }
+
+    Box(modifier = modifier.fillMaxSize()) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 164.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
             item {
-                Text(
-                    message,
-                    modifier = Modifier.padding(horizontal = 20.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.secondary,
-                )
-            }
-        }
-        item {
-            OutlinedTextField(
-                value = query,
-                onValueChange = { query = it },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp),
-                singleLine = true,
-                leadingIcon = {
-                    Icon(Icons.Filled.Search, contentDescription = null)
-                },
-                trailingIcon = {
-                    if (query.isNotBlank()) {
-                        IconButton(onClick = { query = "" }) {
-                            Icon(Icons.Filled.Close, contentDescription = "清空搜索")
-                        }
-                    }
-                },
-                placeholder = { Text("搜索订阅名称、URL、流量或到期时间") },
-            )
-        }
-        if (filteredProfiles.isEmpty()) {
-            item {
-                Text(
-                    if (profiles.isEmpty()) "暂无订阅" else "没有匹配的订阅",
-                    modifier = Modifier.padding(horizontal = 20.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.secondary,
-                )
-            }
-        }
-        items(filteredProfiles, key = { it.id }) { profile ->
-            val selected = profile.id == selectedProfileId
-            var actionMenuExpanded by remember(profile.id) { mutableStateOf(false) }
-            Surface(
-                color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
-                shape = MaterialTheme.shapes.medium,
-                modifier = Modifier
-                    .padding(horizontal = 12.dp)
-                    .combinedClickable(
-                        enabled = renamingProfile?.id != profile.id && editingProfile?.id != profile.id,
-                        onClick = { onProfileSelect(profile.id) },
-                        onLongClick = { actionMenuExpanded = true },
-                    ),
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.weight(1f),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        Text("订阅", style = MaterialTheme.typography.headlineMedium)
+                        Surface(
+                            shape = CircleShape,
+                            color = palette.tonalBlock,
                         ) {
-                            if (renamingProfile?.id == profile.id) {
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    OutlinedTextField(
-                                        value = editingName,
-                                        onValueChange = { editingName = it },
-                                        modifier = Modifier.weight(1f),
-                                        singleLine = true,
-                                        label = { Text("订阅名称") },
-                                    )
-                                    IconButton(
-                                        onClick = { commitRename(profile) },
-                                        enabled = editingName.isNotBlank(),
-                                    ) {
-                                        Icon(Icons.Filled.Check, contentDescription = "保存订阅名称")
-                                    }
-                                    IconButton(
-                                        onClick = {
-                                            renamingProfile = null
-                                            editingName = ""
-                                        },
-                                    ) {
-                                        Icon(Icons.Filled.Close, contentDescription = "取消重命名")
-                                    }
-                                }
-                            } else {
-                                Text(profile.name, style = MaterialTheme.typography.titleMedium)
-                            }
                             Text(
-                                profileMeta(profile),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.secondary,
+                                text = "${profiles.size}",
+                                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                                color = palette.mutedText,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
                             )
-                            if (editingProfile?.id == profile.id) {
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    OutlinedTextField(
-                                        value = editingUrl,
-                                        onValueChange = { editingUrl = it },
-                                        modifier = Modifier.weight(1f),
-                                        singleLine = true,
-                                        label = { Text("订阅 URL") },
-                                        placeholder = { Text("https://example.com/config.yaml") },
-                                    )
-                                    IconButton(
-                                        onClick = { commitProfileUrl(profile) },
-                                        enabled = editingUrl.isNotBlank(),
-                                    ) {
-                                        Icon(Icons.Filled.Check, contentDescription = "保存订阅 URL")
-                                    }
-                                    IconButton(
-                                        onClick = {
-                                            editingProfile = null
-                                            editingUrl = ""
-                                        },
-                                    ) {
-                                        Icon(Icons.Filled.Close, contentDescription = "取消编辑 URL")
-                                    }
-                                }
-                            }
-                        }
-                        if (refreshingProfileId == profile.id) {
-                            CircularProgressIndicator(strokeWidth = 2.dp)
-                        } else {
-                            IconButton(onClick = { onRefreshProfile(profile.id) }) {
-                                Icon(Icons.Filled.Refresh, contentDescription = "更新订阅")
-                            }
-                        }
-                        ProfileActionsMenu(
-                            profile = profile,
-                            canEdit = profile.id != "default" && profile.url.isNotBlank(),
-                            canDelete = profile.id != "default",
-                            onEdit = {
-                                editingProfile = profile
-                                editingUrl = profile.url
-                            },
-                            onRename = {
-                                renamingProfile = profile
-                                editingName = profile.name
-                            },
-                            onCopySource = { onCopyProfileSource(profile.id) },
-                            onShareProfileContent = { onShareProfileContent(profile.id) },
-                            onExportProfileContent = { onExportProfileContent(profile) },
-                            onRefreshWithProxy = { onRefreshProfileWithProxy(profile.id, true) },
-                            onRefreshDirect = { onRefreshProfileWithProxy(profile.id, false) },
-                            onDelete = { deletingProfile = profile },
-                            expandedOverride = actionMenuExpanded,
-                            onExpandedChange = { actionMenuExpanded = it },
-                        )
-                        AnimatedVisibility(selected) {
-                            Icon(Icons.Filled.Check, contentDescription = "当前订阅")
                         }
                     }
-                    SubscriptionUsageBar(profile.subscription)
+                    if (importBusy) {
+                        CircularProgressIndicator(
+                            modifier = Modifier
+                                .padding(end = 6.dp)
+                                .size(18.dp),
+                            strokeWidth = 2.dp,
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            if (searchOpen && query.isNotBlank()) {
+                                query = ""
+                            } else {
+                                searchOpen = !searchOpen
+                            }
+                        },
+                    ) {
+                        Icon(
+                            imageVector = if (searchOpen) Icons.Rounded.Close else Icons.Rounded.Search,
+                            contentDescription = "搜索订阅",
+                        )
+                    }
+                    IconButton(
+                        onClick = onRefreshAllProfiles,
+                        enabled = profiles.any { it.url.isNotBlank() } && refreshingProfileId == null && !importBusy,
+                    ) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = "更新全部订阅")
+                    }
+                    Box {
+                        IconButton(
+                            onClick = { updateAllMenuExpanded = true },
+                            enabled = profiles.any { it.url.isNotBlank() } && refreshingProfileId == null && !importBusy,
+                        ) {
+                            Icon(Icons.Rounded.MoreVert, contentDescription = "更多操作")
+                        }
+                        DropdownMenu(
+                            expanded = updateAllMenuExpanded,
+                            onDismissRequest = { updateAllMenuExpanded = false },
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("按设置更新全部") },
+                                leadingIcon = { Icon(Icons.Rounded.Refresh, contentDescription = null) },
+                                onClick = {
+                                    updateAllMenuExpanded = false
+                                    onRefreshAllProfiles()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("全部通过代理更新") },
+                                leadingIcon = { Icon(Icons.Rounded.Route, contentDescription = null) },
+                                onClick = {
+                                    updateAllMenuExpanded = false
+                                    onRefreshAllProfilesWithProxy(true)
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("全部直连更新") },
+                                leadingIcon = { Icon(Icons.Rounded.WifiOff, contentDescription = null) },
+                                onClick = {
+                                    updateAllMenuExpanded = false
+                                    onRefreshAllProfilesWithProxy(false)
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (searchOpen || query.isNotBlank()) {
+                item {
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        shape = RoundedCornerShape(16.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            unfocusedContainerColor = adaptiveCardColor(),
+                            focusedContainerColor = adaptiveCardColor(),
+                            unfocusedBorderColor = palette.cardBorder,
+                        ),
+                        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(20.dp)) },
+                        trailingIcon = {
+                            if (query.isNotBlank()) {
+                                IconButton(onClick = { query = "" }) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "清空搜索", modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        },
+                        placeholder = { Text("搜索订阅名称、URL、流量或到期时间") },
+                    )
+                }
+            }
+
+            if (message.isNotBlank()) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = palette.tonalBlock,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.mutedText,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        )
+                    }
+                }
+            }
+
+            if (filteredProfiles.isEmpty()) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(24.dp),
+                        color = adaptiveCardColor(),
+                        border = BorderStroke(1.dp, palette.cardBorder),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 36.dp, horizontal = 20.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                text = if (profiles.isEmpty()) "暂无订阅配置" else "没有匹配的订阅",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = palette.mutedText,
+                            )
+                            if (profiles.isEmpty()) {
+                                Button(
+                                    onClick = { showAddSheet = true },
+                                    shape = RoundedCornerShape(14.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Text("添加订阅", modifier = Modifier.padding(start = 6.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            items(filteredProfiles, key = { it.id }) { profile ->
+                val selected = profile.id == selectedProfileId
+                val isRefreshing = refreshingProfileId == profile.id
+                var actionMenuExpanded by remember(profile.id) { mutableStateOf(false) }
+
+                val cardBg = if (selected) {
+                    MaterialTheme.colorScheme.primary.copy(alpha = 0.09f)
+                } else {
+                    adaptiveCardColor()
+                }
+                val borderColor = if (selected) {
+                    MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
+                } else {
+                    palette.cardBorder
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(22.dp),
+                    color = cardBg,
+                    border = BorderStroke(if (selected) 1.5.dp else 1.dp, borderColor),
+                    shadowElevation = if (PulseThemeTokens.hasCustomBackground || selected) 0.dp else 1.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(22.dp))
+                        .combinedClickable(
+                            onClick = { onProfileSelect(profile.id) },
+                            onLongClick = { actionMenuExpanded = true },
+                        ),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            PulseTonalIcon(
+                                icon = if (profile.url.isNotBlank()) Icons.Rounded.CloudQueue else Icons.Rounded.Description,
+                                tint = if (selected) MaterialTheme.colorScheme.primary else palette.mutedText,
+                                containerColor = if (selected) {
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                                } else {
+                                    palette.tonalBlock
+                                },
+                            )
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = profile.name,
+                                        style = MaterialTheme.typography.titleMedium.copy(
+                                            fontWeight = FontWeight.SemiBold,
+                                        ),
+                                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                    if (profile.subscription.expire.isNotBlank()) {
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = palette.tonalBlock,
+                                        ) {
+                                            Text(
+                                                text = profile.subscription.expire,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = palette.mutedText,
+                                                maxLines = 1,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                                Text(
+                                    text = profileMeta(profile),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.mutedText,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (isRefreshing) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier
+                                        .padding(horizontal = 8.dp)
+                                        .size(20.dp),
+                                    strokeWidth = 2.dp,
+                                )
+                            } else if (profile.url.isNotBlank()) {
+                                IconButton(
+                                    onClick = { onRefreshProfile(profile.id) },
+                                    modifier = Modifier.size(36.dp),
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.Refresh,
+                                        contentDescription = "更新订阅",
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                            }
+                            Box {
+                                ProfileActionsMenu(
+                                    profile = profile,
+                                    canEdit = profile.id != "default" && profile.url.isNotBlank(),
+                                    canDelete = profile.id != "default",
+                                    onEdit = {
+                                        editingProfile = profile
+                                        editingUrl = profile.url
+                                    },
+                                    onRename = {
+                                        renamingProfile = profile
+                                        editingName = profile.name
+                                    },
+                                    onCopySource = { onCopyProfileSource(profile.id) },
+                                    onShareProfileContent = { onShareProfileContent(profile.id) },
+                                    onExportProfileContent = { onExportProfileContent(profile) },
+                                    onRefreshWithProxy = { onRefreshProfileWithProxy(profile.id, true) },
+                                    onRefreshDirect = { onRefreshProfileWithProxy(profile.id, false) },
+                                    onDelete = { deletingProfile = profile },
+                                    expandedOverride = actionMenuExpanded,
+                                    onExpandedChange = { actionMenuExpanded = it },
+                                )
+                            }
+                            AnimatedVisibility(visible = selected) {
+                                SelectionBadge(size = 22.dp)
+                            }
+                        }
+                        SubscriptionUsageBar(profile.subscription)
+                    }
                 }
             }
         }
+
+        // FlClash-inspired floating '+' FAB
+        FloatingActionButton(
+            onClick = { showAddSheet = true },
+            shape = RoundedCornerShape(18.dp),
+            containerColor = MaterialTheme.colorScheme.primary,
+            contentColor = MaterialTheme.colorScheme.onPrimary,
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 18.dp, bottom = 92.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Add,
+                contentDescription = "添加订阅",
+                modifier = Modifier.size(26.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun SheetImportOption(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    subtitle: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = PulseThemeTokens.colors
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(16.dp))
+            .background(palette.tonalBlock)
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(22.dp),
+        )
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = subtitle,
+            style = MaterialTheme.typography.labelSmall,
+            color = palette.mutedText,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -453,8 +743,11 @@ private fun ProfileActionsMenu(
             internalExpanded = value
         }
     }
-    IconButton(onClick = { setExpanded(true) }) {
-        Icon(Icons.Filled.MoreVert, contentDescription = "订阅操作")
+    IconButton(
+        onClick = { setExpanded(true) },
+        modifier = Modifier.size(36.dp),
+    ) {
+        Icon(Icons.Rounded.MoreVert, contentDescription = "订阅操作", modifier = Modifier.size(20.dp))
     }
     DropdownMenu(
         expanded = expanded,
@@ -462,15 +755,24 @@ private fun ProfileActionsMenu(
     ) {
         DropdownMenuItem(
             text = { Text("重命名") },
-            leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null) },
+            leadingIcon = { Icon(Icons.Rounded.Edit, contentDescription = null) },
             onClick = {
                 setExpanded(false)
                 onRename()
             },
         )
         DropdownMenuItem(
+            text = { Text("编辑 URL") },
+            leadingIcon = { Icon(Icons.Rounded.Link, contentDescription = null) },
+            enabled = canEdit,
+            onClick = {
+                setExpanded(false)
+                onEdit()
+            },
+        )
+        DropdownMenuItem(
             text = { Text("复制 URL") },
-            leadingIcon = { Icon(Icons.Filled.ContentCopy, contentDescription = null) },
+            leadingIcon = { Icon(Icons.Rounded.ContentCopy, contentDescription = null) },
             enabled = profile.url.isNotBlank(),
             onClick = {
                 setExpanded(false)
@@ -479,41 +781,17 @@ private fun ProfileActionsMenu(
         )
         DropdownMenuItem(
             text = { Text("复制订阅信息") },
-            leadingIcon = { Icon(Icons.Filled.ContentCopy, contentDescription = null) },
+            leadingIcon = { Icon(Icons.Rounded.ContentCopy, contentDescription = null) },
             onClick = {
                 setExpanded(false)
                 clipboard.setText(AnnotatedString(profile.toSubscriptionInfoText()))
                 Toast.makeText(context, "订阅信息已复制", Toast.LENGTH_SHORT).show()
             },
         )
-        DropdownMenuItem(
-            text = { Text("编辑 URL") },
-            leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null) },
-            enabled = canEdit,
-            onClick = {
-                setExpanded(false)
-                onEdit()
-            },
-        )
-        DropdownMenuItem(
-            text = { Text("分享配置") },
-            leadingIcon = { Icon(Icons.Filled.Share, contentDescription = null) },
-            onClick = {
-                setExpanded(false)
-                onShareProfileContent()
-            },
-        )
-        DropdownMenuItem(
-            text = { Text("导出配置") },
-            leadingIcon = { Icon(Icons.Filled.Download, contentDescription = null) },
-            onClick = {
-                setExpanded(false)
-                onExportProfileContent()
-            },
-        )
+        HorizontalDivider()
         DropdownMenuItem(
             text = { Text("通过代理更新") },
-            leadingIcon = { Icon(Icons.Filled.Route, contentDescription = null) },
+            leadingIcon = { Icon(Icons.Rounded.Route, contentDescription = null) },
             enabled = profile.url.isNotBlank(),
             onClick = {
                 setExpanded(false)
@@ -522,7 +800,7 @@ private fun ProfileActionsMenu(
         )
         DropdownMenuItem(
             text = { Text("直连更新") },
-            leadingIcon = { Icon(Icons.Filled.WifiOff, contentDescription = null) },
+            leadingIcon = { Icon(Icons.Rounded.WifiOff, contentDescription = null) },
             enabled = profile.url.isNotBlank(),
             onClick = {
                 setExpanded(false)
@@ -530,8 +808,31 @@ private fun ProfileActionsMenu(
             },
         )
         DropdownMenuItem(
-            text = { Text("删除") },
-            leadingIcon = { Icon(Icons.Filled.Delete, contentDescription = null) },
+            text = { Text("分享配置") },
+            leadingIcon = { Icon(Icons.Rounded.Share, contentDescription = null) },
+            onClick = {
+                setExpanded(false)
+                onShareProfileContent()
+            },
+        )
+        DropdownMenuItem(
+            text = { Text("导出配置") },
+            leadingIcon = { Icon(Icons.Rounded.Download, contentDescription = null) },
+            onClick = {
+                setExpanded(false)
+                onExportProfileContent()
+            },
+        )
+        HorizontalDivider()
+        DropdownMenuItem(
+            text = { Text("删除", color = if (canDelete) PulseThemeTokens.colors.danger else PulseThemeTokens.colors.mutedText) },
+            leadingIcon = {
+                Icon(
+                    Icons.Rounded.DeleteOutline,
+                    contentDescription = null,
+                    tint = if (canDelete) PulseThemeTokens.colors.danger else PulseThemeTokens.colors.mutedText,
+                )
+            },
             enabled = canDelete,
             onClick = {
                 setExpanded(false)
@@ -544,44 +845,53 @@ private fun ProfileActionsMenu(
 @Composable
 private fun SubscriptionUsageBar(subscription: SubscriptionInfoItem) {
     if (!subscription.hasData) return
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    val palette = PulseThemeTokens.colors
+    val progress = (subscription.percent / 100f).coerceIn(0f, 1f)
+    val barColor = when {
+        progress >= 0.92f -> palette.danger
+        progress >= 0.78f -> palette.warning
+        else -> MaterialTheme.colorScheme.primary
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
         if (subscription.total.isNotBlank()) {
-            LinearProgressIndicator(
-                progress = { subscription.percent / 100f },
-                modifier = Modifier.fillMaxWidth(),
-            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(7.dp)
+                    .clip(CircleShape)
+                    .background(palette.tonalBlock),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(progress.coerceAtLeast(0.02f))
+                        .height(7.dp)
+                        .clip(CircleShape)
+                        .background(barColor),
+                )
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    "已用 ${subscription.used}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.secondary,
+                    text = "${subscription.used.ifBlank { "0 B" }} / ${subscription.total}",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Text(
-                    "可用 ${subscription.available} / 总量 ${subscription.total}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.secondary,
+                    text = "剩余 ${subscription.available.ifBlank { "-" }}",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                    color = palette.mutedText,
                 )
             }
-        } else {
-            Text(
-                "流量信息未提供",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.secondary,
-            )
         }
-        Text(
-            "到期 ${subscription.expire}",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.secondary,
-        )
         if (subscription.updateInterval.isNotBlank()) {
             Text(
-                "更新间隔 ${subscription.updateInterval}",
+                text = "自动更新间隔 ${subscription.updateInterval}",
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.secondary,
+                color = palette.mutedText,
             )
         }
     }
@@ -589,7 +899,7 @@ private fun SubscriptionUsageBar(subscription: SubscriptionInfoItem) {
 
 private fun profileMeta(profile: ProfileItem): String {
     val type = if (profile.url.isBlank()) "本地配置" else "远程订阅"
-    return "$type / ${profile.updatedAt}"
+    return "$type · ${profile.updatedAt}"
 }
 
 private fun ProfileItem.toSubscriptionInfoText(): String {
@@ -617,6 +927,7 @@ private fun ProfileItem.searchText(): String {
     val subscription = subscription
     return listOf(
         name,
+        url,
         profileMeta(this),
         subscription.used,
         subscription.available,

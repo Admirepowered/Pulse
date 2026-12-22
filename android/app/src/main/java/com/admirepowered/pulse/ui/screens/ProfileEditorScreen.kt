@@ -1,8 +1,11 @@
 package com.admirepowered.pulse.ui.screens
 
 import android.widget.Toast
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -10,35 +13,46 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Redo
-import androidx.compose.material.icons.automirrored.filled.Undo
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.KeyboardArrowUp
-import androidx.compose.material.icons.filled.Save
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Share
-import androidx.compose.material3.AssistChip
+import androidx.compose.material.icons.automirrored.rounded.Redo
+import androidx.compose.material.icons.automirrored.rounded.Undo
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
@@ -50,8 +64,13 @@ import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
+import com.admirepowered.pulse.ui.components.PulseActionPill
+import com.admirepowered.pulse.ui.components.PulseBadgePill
+import com.admirepowered.pulse.ui.components.PulseCard
+import com.admirepowered.pulse.ui.components.PulseSubScreenHeader
+import com.admirepowered.pulse.ui.components.adaptiveCardColor
+import com.admirepowered.pulse.ui.theme.PulseThemeTokens
 
 @Composable
 fun ProfileEditorScreen(
@@ -69,9 +88,13 @@ fun ProfileEditorScreen(
 ) {
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
+    val palette = PulseThemeTokens.colors
     var searchQuery by remember { mutableStateOf("") }
     var searchIndex by remember { mutableStateOf(0) }
     var jumpLineText by remember { mutableStateOf("") }
+    var toolsOpen by rememberSaveable { mutableStateOf(false) }
+    var searchOpen by rememberSaveable { mutableStateOf(false) }
+    var moreMenuExpanded by remember { mutableStateOf(false) }
     var editorValue by remember {
         mutableStateOf(TextFieldValue(content, selection = TextRange(content.length)))
     }
@@ -126,12 +149,10 @@ fun ProfileEditorScreen(
         onContentChange(next.text)
     }
     fun insertSnippet(snippet: String) {
-        val updated = editorValue.insertYamlSnippet(snippet)
-        applyEditorValue(updated)
+        applyEditorValue(editorValue.insertYamlSnippet(snippet))
     }
     fun applyEditorAction(action: (TextFieldValue) -> TextFieldValue) {
-        val updated = action(editorValue)
-        applyEditorValue(updated)
+        applyEditorValue(action(editorValue))
     }
     fun jumpSearch(delta: Int) {
         if (searchMatches.isEmpty()) return
@@ -149,334 +170,349 @@ fun ProfileEditorScreen(
         if (largeContent) emptyList() else editorText.yamlDiagnostics()
     }
 
-    LazyColumn(
-        modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        item {
-            Row(
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                IconButton(onClick = onBack) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回订阅")
+    Column(modifier = modifier.fillMaxSize()) {
+        PulseSubScreenHeader(
+            title = "编辑配置",
+            subtitle = title.ifBlank { "Profile" },
+            onBack = onBack,
+        ) {
+            IconButton(onClick = { undoEdit() }, enabled = !loading && !saving && undoStack.isNotEmpty()) {
+                Icon(Icons.AutoMirrored.Rounded.Undo, contentDescription = "撤销")
+            }
+            IconButton(onClick = { redoEdit() }, enabled = !loading && !saving && redoStack.isNotEmpty()) {
+                Icon(Icons.AutoMirrored.Rounded.Redo, contentDescription = "重做")
+            }
+            IconButton(onClick = { searchOpen = !searchOpen }) {
+                Icon(
+                    imageVector = if (searchOpen) Icons.Rounded.Close else Icons.Rounded.Search,
+                    contentDescription = "查找",
+                )
+            }
+            if (saving) {
+                CircularProgressIndicator(modifier = Modifier.padding(horizontal = 6.dp).size(18.dp), strokeWidth = 2.dp)
+            } else {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .clickable(enabled = !loading && editorText.isNotBlank(), onClick = onSave),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            Icons.Rounded.Save,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Text(
+                            text = "保存",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onPrimary,
+                        )
+                    }
                 }
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("编辑配置", style = MaterialTheme.typography.headlineSmall)
-                    Text(
-                        title.ifBlank { "Profile" },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.secondary,
-                    )
+            }
+            Box {
+                IconButton(onClick = { moreMenuExpanded = true }) {
+                    Icon(Icons.Rounded.MoreVert, contentDescription = "更多操作")
                 }
-                if (saving) {
-                    CircularProgressIndicator(strokeWidth = 2.dp)
-                } else {
-                    IconButton(
+                DropdownMenu(expanded = moreMenuExpanded, onDismissRequest = { moreMenuExpanded = false }) {
+                    DropdownMenuItem(
+                        text = { Text(if (toolsOpen) "隐藏代码辅助栏" else "显示代码辅助栏") },
+                        leadingIcon = { Icon(Icons.Rounded.Code, contentDescription = null) },
                         onClick = {
+                            toolsOpen = !toolsOpen
+                            moreMenuExpanded = false
+                        },
+                    )
+                    HorizontalDivider()
+                    DropdownMenuItem(
+                        text = { Text("复制配置") },
+                        leadingIcon = { Icon(Icons.Rounded.ContentCopy, contentDescription = null) },
+                        enabled = !loading && editorText.isNotBlank(),
+                        onClick = {
+                            moreMenuExpanded = false
                             clipboard.setText(AnnotatedString(editorText))
                             Toast.makeText(context, "配置已复制", Toast.LENGTH_SHORT).show()
                         },
-                        enabled = !loading && editorText.isNotBlank(),
-                    ) {
-                        Icon(Icons.Filled.ContentCopy, contentDescription = "复制配置")
-                    }
-                    IconButton(
-                        onClick = { onShare(editorText) },
-                        enabled = !loading && editorText.isNotBlank(),
-                    ) {
-                        Icon(Icons.Filled.Share, contentDescription = "分享配置")
-                    }
-                    IconButton(
-                        onClick = { onExportFile(editorText) },
-                        enabled = !loading && editorText.isNotBlank(),
-                    ) {
-                        Icon(Icons.Filled.Download, contentDescription = "导出当前配置")
-                    }
-                    IconButton(
-                        onClick = { undoEdit() },
-                        enabled = !loading && undoStack.isNotEmpty(),
-                    ) {
-                        Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "撤销")
-                    }
-                    IconButton(
-                        onClick = { redoEdit() },
-                        enabled = !loading && redoStack.isNotEmpty(),
-                    ) {
-                        Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = "重做")
-                    }
-                    IconButton(
-                        onClick = onSave,
-                        enabled = !loading && editorText.isNotBlank(),
-                    ) {
-                        Icon(Icons.Filled.Save, contentDescription = "保存配置")
-                    }
-                }
-            }
-        }
-        if (message.isNotBlank()) {
-            item {
-                Text(
-                    message,
-                    modifier = Modifier.padding(horizontal = 20.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.secondary,
-                )
-            }
-        }
-        if (!loading && largeContent) {
-            item {
-                Text(
-                    "配置较大，已关闭实时高亮和基础检查以避免编辑器卡顿。",
-                    modifier = Modifier.padding(horizontal = 20.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.secondary,
-                )
-            }
-        }
-        if (!loading && diagnostics.isNotEmpty()) {
-            item {
-                Column(
-                    modifier = Modifier.padding(horizontal = 20.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Text(
-                        "基础检查发现 ${diagnostics.size} 个提示",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.error,
                     )
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    DropdownMenuItem(
+                        text = { Text("分享配置") },
+                        leadingIcon = { Icon(Icons.Rounded.Share, contentDescription = null) },
+                        enabled = !loading && editorText.isNotBlank(),
+                        onClick = {
+                            moreMenuExpanded = false
+                            onShare(editorText)
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("导出配置") },
+                        leadingIcon = { Icon(Icons.Rounded.Download, contentDescription = null) },
+                        enabled = !loading && editorText.isNotBlank(),
+                        onClick = {
+                            moreMenuExpanded = false
+                            onExportFile(editorText)
+                        },
+                    )
+                }
+            }
+        }
+
+        LazyColumn(
+            modifier = Modifier.weight(1f),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            if (message.isNotBlank()) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = palette.tonalBlock,
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
-                        AssistChip(
-                            onClick = {
-                                clipboard.setText(AnnotatedString(diagnostics.toDiagnosticsText(title)))
-                            },
-                            label = { Text("复制诊断") },
-                        )
-                        AssistChip(
-                            onClick = { onShare(diagnostics.toDiagnosticsText(title)) },
-                            label = { Text("分享诊断") },
-                        )
-                    }
-                    diagnostics.take(5).forEach { diagnostic ->
                         Text(
-                            diagnostic,
+                            text = message,
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.secondary,
-                        )
-                    }
-                    if (diagnostics.size > 5) {
-                        Text(
-                            "还有 ${diagnostics.size - 5} 个提示未显示",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.secondary,
+                            color = palette.mutedText,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                         )
                     }
                 }
             }
-        }
-        if (!loading) {
-            item {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedTextField(
-                        value = searchQuery,
-                        onValueChange = {
-                            searchQuery = it
-                            searchIndex = 0
-                        },
-                        modifier = Modifier.weight(1f),
-                        singleLine = true,
-                        label = { Text("搜索配置") },
-                        leadingIcon = {
-                            Icon(Icons.Filled.Search, contentDescription = null)
-                        },
-                        trailingIcon = {
-                            if (searchQuery.isNotBlank()) {
-                                IconButton(
-                                    onClick = {
-                                        searchQuery = ""
-                                        searchIndex = 0
-                                    },
-                                ) {
-                                    Icon(Icons.Filled.Close, contentDescription = "清空搜索")
+            if (!loading && largeContent) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = palette.warningContainer,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "配置较大，已自动关闭实时高亮和基础检查以保持流畅。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.warning,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        )
+                    }
+                }
+            }
+            if (!loading && diagnostics.isNotEmpty()) {
+                item {
+                    PulseCard(
+                        shape = RoundedCornerShape(18.dp),
+                        containerColor = palette.dangerContainer.copy(alpha = 0.55f),
+                        borderColor = palette.danger.copy(alpha = 0.35f),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "基础检查发现 ${diagnostics.size} 个提示",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = palette.danger,
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    PulseBadgePill(
+                                        text = "复制",
+                                        containerColor = adaptiveCardColor(),
+                                        contentColor = MaterialTheme.colorScheme.onSurface,
+                                        onClick = {
+                                            clipboard.setText(AnnotatedString(diagnostics.toDiagnosticsText(title)))
+                                            Toast.makeText(context, "诊断已复制", Toast.LENGTH_SHORT).show()
+                                        },
+                                    )
+                                    PulseBadgePill(
+                                        text = "分享",
+                                        containerColor = adaptiveCardColor(),
+                                        contentColor = MaterialTheme.colorScheme.onSurface,
+                                        onClick = { onShare(diagnostics.toDiagnosticsText(title)) },
+                                    )
                                 }
                             }
-                        },
-                        supportingText = {
-                            val tip = when {
-                                searchQuery.isBlank() -> "输入关键词后会高亮匹配项"
-                                searchMatches.isEmpty() -> "没有匹配项"
-                                else -> "${searchIndex + 1}/${searchMatches.size}"
+                            diagnostics.take(4).forEach { diagnostic ->
+                                Text(
+                                    text = diagnostic,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
                             }
-                            Text(tip)
-                        },
-                    )
-                    IconButton(
-                        onClick = { jumpSearch(-1) },
-                        enabled = searchMatches.isNotEmpty(),
-                    ) {
-                        Icon(Icons.Filled.KeyboardArrowUp, contentDescription = "上一个匹配")
-                    }
-                    IconButton(
-                        onClick = { jumpSearch(1) },
-                        enabled = searchMatches.isNotEmpty(),
-                    ) {
-                        Icon(Icons.Filled.KeyboardArrowDown, contentDescription = "下一个匹配")
-                    }
-                }
-            }
-        }
-        if (!loading) {
-            item {
-                Column(
-                    modifier = Modifier.padding(horizontal = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        "常用片段",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.secondary,
-                    )
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        yamlSnippets.forEach { snippet ->
-                            AssistChip(
-                                onClick = { insertSnippet(snippet.text) },
-                                label = { Text(snippet.label) },
-                            )
                         }
                     }
                 }
             }
-            item {
-                Row(
-                    modifier = Modifier
-                        .padding(horizontal = 12.dp)
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    AssistChip(onClick = { }, label = { Text("行 ${cursorStatus.line}") })
-                    AssistChip(onClick = { }, label = { Text("列 ${cursorStatus.column}") })
-                    AssistChip(onClick = { }, label = { Text("${cursorStatus.totalLines} 行") })
-                    AssistChip(onClick = { }, label = { Text("${cursorStatus.characters} 字符") })
-                    AssistChip(
-                        onClick = {
-                            clipboard.setText(AnnotatedString(editorText.currentYamlLine(editorValue.selection.start)))
-                            Toast.makeText(context, "当前行已复制", Toast.LENGTH_SHORT).show()
-                        },
-                        enabled = editorText.isNotEmpty(),
-                        label = { Text("复制当前行") },
-                    )
+            if (!loading) {
+                item {
+                    AnimatedVisibility(visible = searchOpen || searchQuery.isNotBlank()) {
+                        PulseCard(shape = RoundedCornerShape(18.dp)) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    OutlinedTextField(
+                                        value = searchQuery,
+                                        onValueChange = {
+                                            searchQuery = it
+                                            searchIndex = 0
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                        singleLine = true,
+                                        shape = RoundedCornerShape(14.dp),
+                                        placeholder = { Text("搜索配置内容") },
+                                        trailingIcon = {
+                                            if (searchQuery.isNotBlank()) {
+                                                IconButton(onClick = { searchQuery = ""; searchIndex = 0 }) {
+                                                    Icon(Icons.Rounded.Close, contentDescription = "清空", modifier = Modifier.size(18.dp))
+                                                }
+                                            }
+                                        },
+                                    )
+                                    IconButton(onClick = { jumpSearch(-1) }, enabled = searchMatches.isNotEmpty()) {
+                                        Icon(Icons.Rounded.KeyboardArrowUp, contentDescription = "上一个")
+                                    }
+                                    IconButton(onClick = { jumpSearch(1) }, enabled = searchMatches.isNotEmpty()) {
+                                        Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "下一个")
+                                    }
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    OutlinedTextField(
+                                        value = jumpLineText,
+                                        onValueChange = { jumpLineText = it.filter(Char::isDigit).take(6) },
+                                        modifier = Modifier.weight(1f),
+                                        singleLine = true,
+                                        shape = RoundedCornerShape(14.dp),
+                                        placeholder = { Text("跳转行号 (1 - ${cursorStatus.totalLines})") },
+                                    )
+                                    PulseActionPill(
+                                        label = "跳转",
+                                        enabled = jumpLineText.toIntOrNull() != null,
+                                        containerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+                                        contentColor = MaterialTheme.colorScheme.primary,
+                                        onClick = { jumpToLine() },
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
-            }
-            item {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedTextField(
-                        value = jumpLineText,
-                        onValueChange = { value ->
-                            jumpLineText = value.filter(Char::isDigit).take(6)
-                        },
-                        modifier = Modifier.weight(1f),
-                        singleLine = true,
-                        label = { Text("跳转到行") },
-                        placeholder = { Text("1 - ${cursorStatus.totalLines}") },
-                    )
-                    AssistChip(
-                        onClick = { jumpToLine() },
-                        enabled = jumpLineText.toIntOrNull() != null,
-                        label = { Text("跳转") },
-                    )
-                }
-            }
-            item {
-                Column(
-                    modifier = Modifier.padding(horizontal = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        "编辑辅助",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.secondary,
-                    )
+
+                // Compact status + quick formatting bar
+                item {
                     Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        AssistChip(
+                        PulseBadgePill(text = "行 ${cursorStatus.line} · 列 ${cursorStatus.column}")
+                        PulseBadgePill(text = "${cursorStatus.totalLines} 行")
+                        PulseBadgePill(
+                            text = "缩进",
+                            containerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+                            contentColor = MaterialTheme.colorScheme.primary,
                             onClick = { applyEditorAction { it.indentSelectedYamlLines() } },
-                            label = { Text("缩进") },
                         )
-                        AssistChip(
+                        PulseBadgePill(
+                            text = "反缩进",
+                            containerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+                            contentColor = MaterialTheme.colorScheme.primary,
                             onClick = { applyEditorAction { it.outdentSelectedYamlLines() } },
-                            label = { Text("反缩进") },
                         )
-                        AssistChip(
+                        PulseBadgePill(
+                            text = "注释",
+                            containerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+                            contentColor = MaterialTheme.colorScheme.primary,
                             onClick = { applyEditorAction { it.toggleYamlComment() } },
-                            label = { Text("注释切换") },
                         )
-                        AssistChip(
+                        PulseBadgePill(
+                            text = "清理空白",
                             onClick = { applyEditorAction { it.cleanYamlWhitespace() } },
-                            label = { Text("清理空白") },
+                        )
+                        PulseBadgePill(
+                            text = if (toolsOpen) "收起片段" else "插入片段",
+                            onClick = { toolsOpen = !toolsOpen },
                         )
                     }
                 }
-            }
-            item {
-                Column(
-                    modifier = Modifier.padding(horizontal = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        "关键词补全",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.secondary,
-                    )
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        yamlCompletions.forEach { completion ->
-                            AssistChip(
-                                onClick = { insertSnippet(completion.text) },
-                                label = { Text(completion.label) },
-                            )
+
+                if (toolsOpen) {
+                    item {
+                        PulseCard(shape = RoundedCornerShape(18.dp)) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text("常用片段", style = MaterialTheme.typography.labelMedium, color = palette.mutedText)
+                                Row(
+                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    yamlSnippets.forEach { snippet ->
+                                        PulseBadgePill(
+                                            text = snippet.label,
+                                            containerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+                                            contentColor = MaterialTheme.colorScheme.primary,
+                                            onClick = { insertSnippet(snippet.text) },
+                                        )
+                                    }
+                                }
+                                Text("关键词补全", style = MaterialTheme.typography.labelMedium, color = palette.mutedText)
+                                Row(
+                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    yamlCompletions.forEach { completion ->
+                                        PulseBadgePill(
+                                            text = completion.label,
+                                            onClick = { insertSnippet(completion.text) },
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
-        }
-        item {
-            if (loading) {
-                CircularProgressIndicator(modifier = Modifier.padding(horizontal = 20.dp))
-            } else {
-                OutlinedTextField(
-                    value = editorValue,
-                    onValueChange = {
-                        applyEditorValue(it)
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 520.dp)
-                        .padding(horizontal = 12.dp),
-                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                    label = { Text("YAML") },
-                    visualTransformation = yamlHighlight,
-                    minLines = 24,
-                )
+            item {
+                if (loading) {
+                    Box(modifier = Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator()
+                    }
+                } else {
+                    OutlinedTextField(
+                        value = editorValue,
+                        onValueChange = { applyEditorValue(it) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 520.dp),
+                        shape = RoundedCornerShape(20.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            unfocusedContainerColor = adaptiveCardColor(),
+                            focusedContainerColor = adaptiveCardColor(),
+                            unfocusedBorderColor = palette.cardBorder,
+                        ),
+                        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        visualTransformation = yamlHighlight,
+                        minLines = 24,
+                    )
+                }
             }
         }
     }

@@ -9,14 +9,18 @@ import (
 	"strings"
 	"time"
 
-	mihomoConfig "github.com/metacubex/mihomo/config"
-	mihomoConstant "github.com/metacubex/mihomo/constant"
-	"github.com/metacubex/mihomo/hub"
-	"github.com/metacubex/mihomo/hub/executor"
-	"github.com/metacubex/mihomo/hub/route"
-	mihomoLog "github.com/metacubex/mihomo/log"
+	clashConfig "github.com/Dreamacro/clash/config"
+	clashConstant "github.com/Dreamacro/clash/constant"
+	clashDNS "github.com/Dreamacro/clash/dns"
+	"github.com/Dreamacro/clash/hub/executor"
+	"github.com/Dreamacro/clash/hub/route"
+	"github.com/Dreamacro/clash/listener"
+	clashLog "github.com/Dreamacro/clash/log"
+	"github.com/Dreamacro/clash/tunnel"
 	"golang.org/x/sys/windows/svc"
 )
+
+var lastCoreStopSignalTime time.Time
 
 func runEmbeddedCore(config serviceConfig, requests <-chan svc.ChangeRequest) (bool, error) {
 	if strings.TrimSpace(config.DataDir) == "" {
@@ -25,30 +29,34 @@ func runEmbeddedCore(config serviceConfig, requests <-chan svc.ChangeRequest) (b
 	if strings.TrimSpace(config.RuntimeConfig) == "" {
 		return false, fmt.Errorf("missing runtimeConfig in %s", defaultConfigFile)
 	}
-	mihomoConstant.SetHomeDir(config.DataDir)
-	mihomoConstant.SetConfig(config.RuntimeConfig)
-	if err := mihomoConfig.Init(mihomoConstant.Path.HomeDir()); err != nil {
+	clashConstant.SetHomeDir(config.DataDir)
+	clashConstant.SetConfig(config.RuntimeConfig)
+	if err := clashConfig.Init(clashConstant.Path.HomeDir()); err != nil {
 		return false, err
 	}
-	// Keep embedMode false so Pulse can synchronously reload configs (PUT /configs?force=true)
-	// and apply runtime settings (PATCH /configs) via the local authenticated controller API.
-	route.SetEmbedMode(false)
-	if err := applyEmbeddedCoreConfig(config); err != nil {
+	if err := applyEmbeddedCoreConfig(config, true); err != nil {
 		return false, err
 	}
-	stopLogForwarder := startMihomoLogForwarder()
+	stopLogForwarder := startClashLogForwarder()
 	defer stopLogForwarder()
 
-	writeLog("embedded core started")
+	writeLog("embedded clash core started")
 	serviceStop := waitForEmbeddedCoreStop(config, requests)
-	route.ReCreateServer(&route.Config{})
+	_ = route.Stop()
+	clashDNS.ReCreateServer("", nil, nil)
+	listener.ReCreateListeners(nil, tunnel.TCPIn(), tunnel.UDPIn())
+	listener.ReCreatePortsListeners(listener.Ports{}, tunnel.TCPIn(), tunnel.UDPIn())
 	executor.Shutdown()
-	writeLog("embedded core stopped")
+	writeLog("embedded clash core stopped")
 	return serviceStop, nil
 }
 
-func applyEmbeddedCoreConfig(config serviceConfig) error {
+func applyEmbeddedCoreConfig(config serviceConfig, startController bool) error {
 	configBytes, err := os.ReadFile(config.RuntimeConfig)
+	if err != nil {
+		return err
+	}
+	cfg, err := executor.ParseWithBytes(configBytes)
 	if err != nil {
 		return err
 	}
@@ -56,21 +64,35 @@ func applyEmbeddedCoreConfig(config serviceConfig) error {
 	if parsed, err := url.Parse(config.ApiBase); err == nil && parsed.Host != "" {
 		controller = parsed.Host
 	}
-	return hub.Parse(configBytes, hub.WithExternalController(controller), hub.WithSecret(config.Secret))
+	cfg.General.ExternalController = controller
+	cfg.General.Secret = config.Secret
+	executor.ApplyConfig(cfg, true)
+	if startController {
+		go route.Start(controller, config.Secret)
+	}
+	return nil
 }
 
-func startMihomoLogForwarder() func() {
-	sub := mihomoLog.Subscribe()
+func recordHostLog(level, message string) {
+	route.RecordServiceLog(level, message)
+}
+
+func startClashLogForwarder() func() {
+	sub := clashLog.Subscribe()
 	go func() {
-		for event := range sub {
-			if event.LogLevel < mihomoLog.Level() {
+		for elm := range sub {
+			event, ok := elm.(clashLog.Event)
+			if !ok {
 				continue
 			}
-			writeLog("mihomo " + event.Type() + ": " + event.Payload)
+			if event.LogLevel < clashLog.Level() {
+				continue
+			}
+			writeDiskLog("clash " + event.Type() + ": " + event.Payload)
 		}
 	}()
 	return func() {
-		mihomoLog.UnSubscribe(sub)
+		clashLog.UnSubscribe(sub)
 	}
 }
 
@@ -80,13 +102,18 @@ func waitForEmbeddedCoreStop(config serviceConfig, requests <-chan svc.ChangeReq
 	ticker := time.NewTicker(150 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		if signalModTime(config.StopSignal).After(stopMarker) {
-			writeLog("embedded core stop signal received")
-			return false
+		if nextStop := signalModTime(config.StopSignal); nextStop.After(stopMarker) {
+			if signalModTime(config.StartSignal).After(nextStop) {
+				stopMarker = nextStop
+			} else {
+				lastCoreStopSignalTime = nextStop
+				writeLog("embedded core stop signal received")
+				return false
+			}
 		}
 		if nextReloadMarker := signalModTime(config.ReloadSignal); nextReloadMarker.After(reloadMarker) {
 			reloadMarker = nextReloadMarker
-			if err := applyEmbeddedCoreConfig(config); err != nil {
+			if err := applyEmbeddedCoreConfig(config, false); err != nil {
 				writeLog("embedded core reload failed: " + err.Error())
 			} else {
 				writeLog("embedded core config reloaded")
@@ -105,10 +132,15 @@ func waitForEmbeddedCoreStop(config serviceConfig, requests <-chan svc.ChangeReq
 
 func waitForEmbeddedCoreStart(config serviceConfig, requests <-chan svc.ChangeRequest) bool {
 	startMarker := signalModTime(config.StartSignal)
+	if !lastCoreStopSignalTime.IsZero() && startMarker.After(lastCoreStopSignalTime) {
+		writeLog("embedded core start signal already pending after stop")
+		return false
+	}
 	ticker := time.NewTicker(150 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		if signalModTime(config.StartSignal).After(startMarker) {
+		currentStart := signalModTime(config.StartSignal)
+		if currentStart.After(startMarker) || (!lastCoreStopSignalTime.IsZero() && currentStart.After(lastCoreStopSignalTime)) {
 			writeLog("embedded core start signal received")
 			return false
 		}

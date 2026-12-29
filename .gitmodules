@@ -1,4 +1,4 @@
-[submodule "mihomo"]
-	path = mihomo
-	url = https://github.com/MetaCubeX/mihomo.git
-	branch = Meta
+[submodule "clash"]
+	path = clash
+	url = https://github.com/Admirepowered/clash.git
+	branch = main

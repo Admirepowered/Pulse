@@ -34,6 +34,11 @@ func ensureStartupServiceExecutable(dataDir string) (string, error) {
 		_ = writeStartupServiceBuildNumber(dataDir)
 		return servicePath, nil
 	}
+	if err == nil && isCoreServiceRunning() && !isProcessElevated() {
+		// Do not stop or swap the binary behind a running LocalSystem service
+		// while non-elevated; let the elevated UpdateStartupService flow replace it.
+		return servicePath, nil
+	}
 
 	tempPath := servicePath + ".new"
 	if err := os.WriteFile(tempPath, data, 0o755); err != nil {

@@ -108,39 +108,14 @@ type Settings struct {
 	Mode                   string         `json:"mode"`
 	LogLevel               string         `json:"logLevel"`
 	TunEnabled             bool           `json:"tunEnabled"`
+	TunDriver              string         `json:"tunDriver"`
 	TunInterface           string         `json:"tunInterface"`
-	TunStack               string         `json:"tunStack"`
 	TunAutoRoute           bool           `json:"tunAutoRoute"`
-	TunAutoRedirect        bool           `json:"tunAutoRedirect"`
 	TunAutoDetect          bool           `json:"tunAutoDetectInterface"`
 	TunDNSHijack           []string       `json:"tunDNSHijack"`
 	TunDevice              string         `json:"tunDevice"`
 	TunMTU                 int            `json:"tunMTU"`
-	TunStrictRoute         bool           `json:"tunStrictRoute"`
-	TunGSO                 bool           `json:"tunGSO"`
-	TunGSOMaxSize          int            `json:"tunGSOMaxSize"`
-	TunInet6Address        string         `json:"tunInet6Address"`
-	TunUDPTimeout          int            `json:"tunUDPTimeout"`
-	TunIPRoute2Table       int            `json:"tunIPRoute2TableIndex"`
-	TunIPRoute2Rule        int            `json:"tunIPRoute2RuleIndex"`
-	TunEINAT               bool           `json:"tunEndpointIndependentNAT"`
-	TunRouteSet            []string       `json:"tunRouteAddressSet"`
-	TunRouteExcludeSet     []string       `json:"tunRouteExcludeAddressSet"`
-	TunRouteAddress        []string       `json:"tunRouteAddress"`
-	TunRouteExclude        []string       `json:"tunRouteExcludeAddress"`
-	TunIncludeIF           []string       `json:"tunIncludeInterface"`
-	TunExcludeIF           []string       `json:"tunExcludeInterface"`
-	TunIncludeUID          []int          `json:"tunIncludeUID"`
-	TunIncludeUIDRange     []string       `json:"tunIncludeUIDRange"`
-	TunExcludeUID          []int          `json:"tunExcludeUID"`
-	TunExcludeUIDRange     []string       `json:"tunExcludeUIDRange"`
-	TunIncludeAndroid      []int          `json:"tunIncludeAndroidUser"`
-	TunIncludePackage      []string       `json:"tunIncludePackage"`
-	TunExcludePackage      []string       `json:"tunExcludePackage"`
-	TunInet4Route          []string       `json:"tunInet4RouteAddress"`
-	TunInet6Route          []string       `json:"tunInet6RouteAddress"`
-	TunInet4RouteExclude   []string       `json:"tunInet4RouteExcludeAddress"`
-	TunInet6RouteExclude   []string       `json:"tunInet6RouteExcludeAddress"`
+	TunInet4Address        string         `json:"tunInet4Address"`
 	SystemProxy            bool           `json:"systemProxy"`
 	DelayTestURL           string         `json:"delayTestUrl"`
 	Language               string         `json:"language"`
@@ -209,6 +184,7 @@ type RuntimeState struct {
 	Platform               string          `json:"platform"`
 	AppEmbeddedCore        bool            `json:"appEmbeddedCore"`
 	ServiceEmbeddedCore    bool            `json:"serviceEmbeddedCore"`
+	ServiceLogURL          string          `json:"serviceLogUrl"`
 	CoreModeImplementation string          `json:"coreModeImplementation"`
 	StartedAt              int64           `json:"startedAt"`
 	DataDir                string          `json:"dataDir"`
@@ -456,24 +432,39 @@ func (a *App) syncStartupServiceIfElevated() {
 	a.mu.Lock()
 	settings := a.store.Settings
 	dataDir := a.dataDir
+	profile, hasProfile := a.activeProfileLocked()
 	a.mu.Unlock()
-	if !settings.AutoStartService || !isProcessElevated() {
+	if (!settings.AutoStartService && settings.CoreMode != "service") || !isProcessElevated() {
 		return
 	}
 	helperMissing := startupServiceExecutableMissing(dataDir)
 	installedNumber, updateAvailable := startupServiceBuildStatus(dataDir, settings)
-	registered := startupServiceRegistered() && coreServiceRegistered()
+	registered := coreServiceRegistered() && (!settings.AutoStartService || startupServiceRegistered())
 	if registered && !updateAvailable && !helperMissing {
 		return
+	}
+	if hasProfile {
+		_, _ = a.buildRuntimeConfig(profile, settings)
 	}
 	if updateAvailable {
 		a.appendLog("info", fmt.Sprintf("service helper update detected: installed=%s current=%s", installedNumber, ServiceBuildNumber))
 	} else {
 		a.appendLog("info", "service startup enabled, syncing registered services")
 	}
-	if err := setServiceAutoStart(dataDir, settings, true); err != nil {
-		a.appendLog("error", "service startup auto sync failed: "+err.Error())
-		return
+	if settings.AutoStartService {
+		if err := setServiceAutoStart(dataDir, settings, true); err != nil {
+			a.appendLog("error", "service startup auto sync failed: "+err.Error())
+			return
+		}
+	} else {
+		if err := syncStartupServiceExecutable(dataDir); err != nil {
+			a.appendLog("error", "service helper auto sync failed: "+err.Error())
+			return
+		}
+		if coreServiceRegistered() {
+			runtimeConfig := filepath.Join(dataDir, "pulse-runtime.yaml")
+			_ = startServiceCore(dataDir, settings, runtimeConfig)
+		}
 	}
 	a.appendLog("info", "service startup auto sync applied")
 }
@@ -482,6 +473,7 @@ func (a *App) UpdateStartupService() error {
 	a.mu.Lock()
 	settings := a.store.Settings
 	dataDir := a.dataDir
+	profile, hasProfile := a.activeProfileLocked()
 	a.mu.Unlock()
 	if appHasEmbeddedCore() {
 		return nil
@@ -496,6 +488,9 @@ func (a *App) UpdateStartupService() error {
 		}()
 		return nil
 	}
+	if hasProfile {
+		_, _ = a.buildRuntimeConfig(profile, settings)
+	}
 	if settings.AutoStartService {
 		if err := setServiceAutoStart(dataDir, settings, true); err != nil {
 			return err
@@ -503,6 +498,12 @@ func (a *App) UpdateStartupService() error {
 	} else {
 		if err := syncStartupServiceExecutable(dataDir); err != nil {
 			return err
+		}
+		if coreServiceRegistered() {
+			runtimeConfig := filepath.Join(dataDir, "pulse-runtime.yaml")
+			if err := startServiceCore(dataDir, settings, runtimeConfig); err != nil {
+				return err
+			}
 		}
 	}
 	a.emitStateChanged()
@@ -734,7 +735,7 @@ func (a *App) initStore() error {
 	needsSave := strings.TrimSpace(a.store.Settings.Secret) == ""
 	missingAutoStartCore := !storeHasSetting(data, "autoStartCore")
 	missingBackgroundOpacity := !storeHasSetting(data, "backgroundOpacity")
-	missingTunDefaults := !storeHasSetting(data, "tunStack")
+	missingTunDefaults := !storeHasSetting(data, "tunDriver")
 	a.store.Settings = mergeSettings(a.store.Settings, defaultSettings())
 	if missingAutoStartCore {
 		a.store.Settings.AutoStartCore = true
@@ -744,11 +745,11 @@ func (a *App) initStore() error {
 	}
 	if missingTunDefaults {
 		defaults := defaultSettings()
-		a.store.Settings.TunStack = defaults.TunStack
+		a.store.Settings.TunDriver = defaults.TunDriver
 		a.store.Settings.TunAutoRoute = defaults.TunAutoRoute
-		a.store.Settings.TunAutoRedirect = defaults.TunAutoRedirect
 		a.store.Settings.TunAutoDetect = defaults.TunAutoDetect
 		a.store.Settings.TunDNSHijack = defaults.TunDNSHijack
+		a.store.Settings.TunInet4Address = defaults.TunInet4Address
 	}
 	if needsSave || missingAutoStartCore || missingBackgroundOpacity || missingTunDefaults {
 		return a.saveStoreLocked()
@@ -757,9 +758,9 @@ func (a *App) initStore() error {
 }
 
 func defaultSettings() Settings {
-	core := "mihomo"
+	core := "clash"
 	if goruntime.GOOS == "windows" {
-		core = "mihomo.exe"
+		core = "clash.exe"
 	}
 	return Settings{
 		CorePath:          core,
@@ -772,11 +773,13 @@ func defaultSettings() Settings {
 		Language:          "zh",
 		Theme:             "system",
 		TunEnabled:        false,
-		TunStack:          "mixed",
+		TunDriver:         "wintun",
 		TunAutoRoute:      true,
-		TunAutoRedirect:   true,
 		TunAutoDetect:     true,
-		TunDNSHijack:      []string{"any:53", "tcp://any:53"},
+		TunDevice:         "Clash",
+		TunMTU:            9000,
+		TunInet4Address:   "198.18.0.1/30",
+		TunDNSHijack:      []string{"any:53"},
 		DelayTestURL:      defaultDelayTestURL,
 		AutoStartCore:     true,
 		CloseBehavior:     "minimize",
@@ -819,14 +822,12 @@ func mergeSettings(current, defaults Settings) Settings {
 	if current.Theme == "" {
 		current.Theme = defaults.Theme
 	}
-	if current.TunStack == "" {
-		current.TunStack = defaults.TunStack
-	}
+	current.TunDriver = normalizedTunDriver(current.TunDriver)
 	if len(current.TunDNSHijack) == 0 {
 		current.TunDNSHijack = defaults.TunDNSHijack
 	}
-	if len(current.TunIncludeIF) > 0 && len(current.TunExcludeIF) > 0 {
-		current.TunExcludeIF = nil
+	if strings.TrimSpace(current.TunInet4Address) == "" {
+		current.TunInet4Address = defaults.TunInet4Address
 	}
 	if current.CloseBehavior == "" {
 		current.CloseBehavior = defaults.CloseBehavior
@@ -959,6 +960,10 @@ func (a *App) GetSnapshot() RuntimeState {
 	customNodeNames := a.activeCustomNodeNamesLocked()
 	traffic, apiOK := a.fetchTraffic()
 	serviceBuildNumber, serviceUpdateAvailable := startupServiceBuildStatus(dataDir, settings)
+	serviceLogURL := controllerRecentLogsURL(settings)
+	if !appHasEmbeddedCore() && apiOK {
+		logs = mergeRecentLogs(logs, a.fetchControllerRecentLogs(80), 80)
+	}
 	return RuntimeState{
 		CustomNodeNames:        customNodeNames,
 		Running:                running,
@@ -972,6 +977,7 @@ func (a *App) GetSnapshot() RuntimeState {
 		Platform:               goruntime.GOOS,
 		AppEmbeddedCore:        appHasEmbeddedCore(),
 		ServiceEmbeddedCore:    serviceHelperHasEmbeddedCore(),
+		ServiceLogURL:          serviceLogURL,
 		CoreModeImplementation: coreModeImplementation(settings),
 		StartedAt:              startedAt,
 		DataDir:                dataDir,
@@ -1219,75 +1225,25 @@ func tunSettingsChanged(previous, next Settings) bool {
 
 func tunSettingsSnapshot(settings Settings) any {
 	return struct {
-		Enabled           bool
-		Interface         string
-		Stack             string
-		AutoRoute         bool
-		AutoRedirect      bool
-		AutoDetect        bool
-		DNSHijack         []string
-		Device            string
-		MTU               int
-		StrictRoute       bool
-		GSO               bool
-		GSOMaxSize        int
-		Inet6Address      string
-		UDPTimeout        int
-		IPRoute2Table     int
-		IPRoute2Rule      int
-		EINAT             bool
-		RouteSet          []string
-		RouteExcludeSet   []string
-		RouteAddress      []string
-		RouteExclude      []string
-		IncludeIF         []string
-		ExcludeIF         []string
-		IncludeUID        []int
-		IncludeUIDRange   []string
-		ExcludeUID        []int
-		ExcludeUIDRange   []string
-		IncludeAndroid    []int
-		IncludePackage    []string
-		ExcludePackage    []string
-		Inet4Route        []string
-		Inet6Route        []string
-		Inet4RouteExclude []string
-		Inet6RouteExclude []string
+		Enabled      bool
+		Driver       string
+		Interface    string
+		AutoRoute    bool
+		AutoDetect   bool
+		DNSHijack    []string
+		Device       string
+		MTU          int
+		Inet4Address string
 	}{
-		Enabled:           settings.TunEnabled,
-		Interface:         strings.TrimSpace(settings.TunInterface),
-		Stack:             strings.TrimSpace(settings.TunStack),
-		AutoRoute:         settings.TunAutoRoute,
-		AutoRedirect:      settings.TunAutoRedirect,
-		AutoDetect:        settings.TunAutoDetect,
-		DNSHijack:         settings.TunDNSHijack,
-		Device:            strings.TrimSpace(settings.TunDevice),
-		MTU:               settings.TunMTU,
-		StrictRoute:       settings.TunStrictRoute,
-		GSO:               settings.TunGSO,
-		GSOMaxSize:        settings.TunGSOMaxSize,
-		Inet6Address:      strings.TrimSpace(settings.TunInet6Address),
-		UDPTimeout:        settings.TunUDPTimeout,
-		IPRoute2Table:     settings.TunIPRoute2Table,
-		IPRoute2Rule:      settings.TunIPRoute2Rule,
-		EINAT:             settings.TunEINAT,
-		RouteSet:          settings.TunRouteSet,
-		RouteExcludeSet:   settings.TunRouteExcludeSet,
-		RouteAddress:      settings.TunRouteAddress,
-		RouteExclude:      settings.TunRouteExclude,
-		IncludeIF:         settings.TunIncludeIF,
-		ExcludeIF:         settings.TunExcludeIF,
-		IncludeUID:        settings.TunIncludeUID,
-		IncludeUIDRange:   settings.TunIncludeUIDRange,
-		ExcludeUID:        settings.TunExcludeUID,
-		ExcludeUIDRange:   settings.TunExcludeUIDRange,
-		IncludeAndroid:    settings.TunIncludeAndroid,
-		IncludePackage:    settings.TunIncludePackage,
-		ExcludePackage:    settings.TunExcludePackage,
-		Inet4Route:        settings.TunInet4Route,
-		Inet6Route:        settings.TunInet6Route,
-		Inet4RouteExclude: settings.TunInet4RouteExclude,
-		Inet6RouteExclude: settings.TunInet6RouteExclude,
+		Enabled:      settings.TunEnabled,
+		Driver:       normalizedTunDriver(settings.TunDriver),
+		Interface:    strings.TrimSpace(settings.TunInterface),
+		AutoRoute:    settings.TunAutoRoute,
+		AutoDetect:   settings.TunAutoDetect,
+		DNSHijack:    settings.TunDNSHijack,
+		Device:       strings.TrimSpace(settings.TunDevice),
+		MTU:          settings.TunMTU,
+		Inet4Address: strings.TrimSpace(settings.TunInet4Address),
 	}
 }
 
@@ -3119,55 +3075,24 @@ func (a *App) applyRuntimeSettings(settings Settings) error {
 
 func tunConfigMap(settings Settings) map[string]any {
 	config := map[string]any{
-		"enable":                   settings.TunEnabled,
-		"stack":                    normalizedTunStack(settings.TunStack),
-		"dns-hijack":               nonEmptyStrings(settings.TunDNSHijack),
-		"auto-route":               settings.TunAutoRoute,
-		"auto-redirect":            settings.TunAutoRedirect,
-		"auto-detect-interface":    settings.TunAutoDetect,
-		"strict-route":             settings.TunStrictRoute,
-		"endpoint-independent-nat": settings.TunEINAT,
+		"enable":                settings.TunEnabled,
+		"driver":                normalizedTunDriver(settings.TunDriver),
+		"auto-route":            settings.TunAutoRoute,
+		"auto-detect-interface": settings.TunAutoDetect,
+		"dns-hijack":            nonEmptyStrings(settings.TunDNSHijack),
 	}
 	addOptionalString(config, "device", settings.TunDevice)
 	addOptionalInt(config, "mtu", settings.TunMTU)
-	addOptionalBool(config, "gso", settings.TunGSO)
-	addOptionalInt(config, "gso-max-size", settings.TunGSOMaxSize)
-	addOptionalString(config, "inet6-address", settings.TunInet6Address)
-	addOptionalInt(config, "udp-timeout", settings.TunUDPTimeout)
-	addOptionalInt(config, "iproute2-table-index", settings.TunIPRoute2Table)
-	addOptionalInt(config, "iproute2-rule-index", settings.TunIPRoute2Rule)
-	addOptionalStringSlice(config, "route-address-set", settings.TunRouteSet)
-	addOptionalStringSlice(config, "route-exclude-address-set", settings.TunRouteExcludeSet)
-	addOptionalStringSlice(config, "route-address", settings.TunRouteAddress)
-	addOptionalStringSlice(config, "route-exclude-address", settings.TunRouteExclude)
-	includeIF := nonEmptyStrings(settings.TunIncludeIF)
-	if len(includeIF) == 0 && strings.TrimSpace(settings.TunInterface) != "" {
-		includeIF = []string{strings.TrimSpace(settings.TunInterface)}
-	}
-	addOptionalStringSlice(config, "include-interface", includeIF)
-	if len(includeIF) == 0 {
-		addOptionalStringSlice(config, "exclude-interface", settings.TunExcludeIF)
-	}
-	addOptionalIntSlice(config, "include-uid", settings.TunIncludeUID)
-	addOptionalStringSlice(config, "include-uid-range", settings.TunIncludeUIDRange)
-	addOptionalIntSlice(config, "exclude-uid", settings.TunExcludeUID)
-	addOptionalStringSlice(config, "exclude-uid-range", settings.TunExcludeUIDRange)
-	addOptionalIntSlice(config, "include-android-user", settings.TunIncludeAndroid)
-	addOptionalStringSlice(config, "include-package", settings.TunIncludePackage)
-	addOptionalStringSlice(config, "exclude-package", settings.TunExcludePackage)
-	addOptionalStringSlice(config, "inet4-route-address", settings.TunInet4Route)
-	addOptionalStringSlice(config, "inet6-route-address", settings.TunInet6Route)
-	addOptionalStringSlice(config, "inet4-route-exclude-address", settings.TunInet4RouteExclude)
-	addOptionalStringSlice(config, "inet6-route-exclude-address", settings.TunInet6RouteExclude)
+	addOptionalString(config, "inet4-address", settings.TunInet4Address)
 	return config
 }
 
-func normalizedTunStack(value string) string {
+func normalizedTunDriver(value string) string {
 	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "system", "gvisor", "mixed":
-		return strings.ToLower(strings.TrimSpace(value))
+	case "tap", "tap-windows", "tap-windows6":
+		return "tap"
 	default:
-		return "mixed"
+		return "wintun"
 	}
 }
 
@@ -3252,8 +3177,81 @@ func (a *App) waitForAPIReady(timeout time.Duration) error {
 
 func (a *App) GetLogs() []LogLine {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.recentLogsLocked(300)
+	localLogs := a.recentLogsLocked(300)
+	a.mu.Unlock()
+	if !appHasEmbeddedCore() {
+		return mergeRecentLogs(localLogs, a.fetchControllerRecentLogs(300), 300)
+	}
+	return localLogs
+}
+
+func controllerRecentLogsURL(settings Settings) string {
+	base := strings.TrimRight(strings.TrimSpace(settings.ApiBase), "/")
+	if base == "" {
+		base = strings.TrimRight(defaultSettings().ApiBase, "/")
+	}
+	if strings.TrimSpace(settings.Secret) != "" {
+		return base + "/logs/recent?stream=1&token=" + url.QueryEscape(settings.Secret)
+	}
+	return base + "/logs/recent?stream=1"
+}
+
+func (a *App) fetchControllerRecentLogs(limit int) []LogLine {
+	if limit <= 0 {
+		limit = 300
+	}
+	var entries []struct {
+		Time    int64  `json:"time"`
+		Level   string `json:"level"`
+		Source  string `json:"source"`
+		Message string `json:"message"`
+	}
+	if err := a.apiRequest(http.MethodGet, fmt.Sprintf("/logs/recent?format=json&tail=%d", limit), nil, &entries); err != nil {
+		return nil
+	}
+	out := make([]LogLine, 0, len(entries))
+	for _, entry := range entries {
+		msg := strings.TrimSpace(entry.Message)
+		if msg == "" {
+			continue
+		}
+		if entry.Source != "" && entry.Source != "clash" {
+			msg = "[" + entry.Source + "] " + msg
+		}
+		out = append(out, LogLine{
+			Time:    entry.Time,
+			Level:   firstNonEmpty(entry.Level, "info"),
+			Message: msg,
+		})
+	}
+	return out
+}
+
+func mergeRecentLogs(localLogs, serviceLogs []LogLine, limit int) []LogLine {
+	if len(serviceLogs) == 0 {
+		return localLogs
+	}
+	combined := make([]LogLine, 0, len(localLogs)+len(serviceLogs))
+	seen := make(map[string]struct{}, len(localLogs)+len(serviceLogs))
+	appendUnique := func(items []LogLine) {
+		for _, item := range items {
+			key := fmt.Sprintf("%d|%s|%s", item.Time, item.Level, item.Message)
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			combined = append(combined, item)
+		}
+	}
+	appendUnique(localLogs)
+	appendUnique(serviceLogs)
+	sort.SliceStable(combined, func(i, j int) bool {
+		return combined[i].Time < combined[j].Time
+	})
+	if limit > 0 && len(combined) > limit {
+		return combined[len(combined)-limit:]
+	}
+	return combined
 }
 
 func (a *App) OpenDataDirectory() error {
@@ -3674,20 +3672,20 @@ func (a *App) resolveCorePath(corePath string) (string, error) {
 func (a *App) corePathCandidates(coreName string) []string {
 	names := uniqueStrings([]string{
 		coreName,
+		"clash.exe",
+		"clash",
 		"mihomo.exe",
 		"mihomo",
 		"clash-meta.exe",
 		"clash-meta",
-		"clash.exe",
-		"clash",
 	})
 	roots := []string{}
 	if cwd, err := os.Getwd(); err == nil {
 		roots = append(
 			roots,
 			filepath.Join(cwd, "build", "bin"),
-			filepath.Join(cwd, "mihomo", "bin"),
-			filepath.Join(cwd, "mihomo", "build", "bin"),
+			filepath.Join(cwd, "clash", "bin"),
+			filepath.Join(cwd, "clash", "build", "bin"),
 			cwd,
 		)
 	}
@@ -3735,10 +3733,11 @@ func mergeRuntimeConfig(content []byte, settings Settings, controller string, cu
 	setYAMLScalar(root, "log-level", normalizeLogLevel(settings.LogLevel))
 	setYAMLScalar(root, "external-controller", controller)
 	setYAMLScalar(root, "secret", settings.Secret)
-	if strings.TrimSpace(settings.TunInet6Address) != "" {
-		setYAMLScalar(root, "ipv6", true)
+	if ifaceName := strings.TrimSpace(settings.TunInterface); ifaceName != "" {
+		setYAMLScalar(root, "interface-name", ifaceName)
+	} else {
+		deleteYAMLKey(root, "interface-name")
 	}
-	deleteYAMLKey(root, "interface-name")
 
 	tun := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
 	writeTunYAML(tun, settings)
@@ -3985,13 +3984,8 @@ func mergeCustomNodesIntoYAML(root *yaml.Node, entry CustomNodeEntry) {
 func writeTunYAML(tun *yaml.Node, settings Settings) {
 	config := tunConfigMap(settings)
 	keys := []string{
-		"enable", "stack", "auto-route", "auto-redirect", "auto-detect-interface", "dns-hijack",
-		"device", "mtu", "strict-route", "gso", "gso-max-size", "inet6-address", "udp-timeout",
-		"iproute2-table-index", "iproute2-rule-index", "endpoint-independent-nat",
-		"route-address-set", "route-exclude-address-set", "route-address", "route-exclude-address",
-		"include-interface", "exclude-interface", "include-uid", "include-uid-range", "exclude-uid",
-		"exclude-uid-range", "include-android-user", "include-package", "exclude-package",
-		"inet4-route-address", "inet6-route-address", "inet4-route-exclude-address", "inet6-route-exclude-address",
+		"enable", "driver", "device", "mtu", "inet4-address",
+		"auto-route", "auto-detect-interface", "dns-hijack",
 	}
 	for _, key := range keys {
 		value, ok := config[key]
@@ -4265,6 +4259,9 @@ func (a *App) runMihomoAPILogSubscription(ctx context.Context, settings Settings
 		base = strings.TrimRight(defaultSettings().ApiBase, "/")
 	}
 	level := normalizeLogLevel(settings.LogLevel)
+	if level == "silent" {
+		level = "info"
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/logs?level="+url.QueryEscape(level), nil)
 	if err != nil {
 		a.appendLog("warn", "mihomo log subscription request failed: "+err.Error())
@@ -4304,12 +4301,17 @@ func (a *App) runMihomoAPILogSubscription(ctx context.Context, settings Settings
 			continue
 		}
 		a.appendDataLog("mihomo.log", level, message)
+		entry := LogLine{Time: time.Now().Unix(), Level: level, Message: message}
 		a.mu.Lock()
-		a.logLines = append(a.logLines, LogLine{Time: time.Now().Unix(), Level: level, Message: message})
+		a.logLines = append(a.logLines, entry)
 		if len(a.logLines) > 500 {
 			a.logLines = append([]LogLine(nil), a.logLines[len(a.logLines)-500:]...)
 		}
+		ctx := a.ctx
 		a.mu.Unlock()
+		if ctx != nil {
+			wailsruntime.EventsEmit(ctx, "pulse:log", entry)
+		}
 	}
 	if err := scanner.Err(); err != nil && !errors.Is(ctx.Err(), context.Canceled) {
 		a.appendLog("warn", "mihomo log subscription stopped: "+err.Error())
@@ -4331,11 +4333,16 @@ func (a *App) clearMihomoAPILogSubscription(ctx context.Context) {
 
 func (a *App) appendLog(level, message string) {
 	a.appendDataLog("app.log", level, message)
+	entry := LogLine{Time: time.Now().Unix(), Level: level, Message: message}
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.logLines = append(a.logLines, LogLine{Time: time.Now().Unix(), Level: level, Message: message})
+	a.logLines = append(a.logLines, entry)
 	if len(a.logLines) > 500 {
 		a.logLines = append([]LogLine(nil), a.logLines[len(a.logLines)-500:]...)
+	}
+	ctx := a.ctx
+	a.mu.Unlock()
+	if ctx != nil {
+		wailsruntime.EventsEmit(ctx, "pulse:log", entry)
 	}
 }
 

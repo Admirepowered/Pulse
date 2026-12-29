@@ -15,3 +15,5 @@ func runEmbeddedCore(config serviceConfig, requests <-chan svc.ChangeRequest) (b
 func waitForEmbeddedCoreStart(config serviceConfig, requests <-chan svc.ChangeRequest) bool {
 	return true
 }
+
+func recordHostLog(level, message string) {}

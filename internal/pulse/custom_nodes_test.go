@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/metacubex/mihomo/adapter"
+	"github.com/Dreamacro/clash/adapter"
 	"gopkg.in/yaml.v3"
 )
 

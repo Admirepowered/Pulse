@@ -474,6 +474,23 @@ func quoteWindowsArg(value string) string {
 }
 
 func writeLog(message string) {
+	recordHostLog(inferHostLogLevel(message), message)
+	writeDiskLog(message)
+}
+
+func inferHostLogLevel(message string) string {
+	lower := strings.ToLower(message)
+	switch {
+	case strings.Contains(lower, "error") || strings.Contains(lower, "failed"):
+		return "error"
+	case strings.Contains(lower, "warn"):
+		return "warning"
+	default:
+		return "info"
+	}
+}
+
+func writeDiskLog(message string) {
 	executable, err := os.Executable()
 	if err != nil {
 		return

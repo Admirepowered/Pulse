@@ -12,8 +12,9 @@ import (
 )
 
 const (
-	geositeURL = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat"
-	geoipURL   = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb"
+	geositeURL     = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat"
+	geoipURL       = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb"
+	countryMMDBURL = "https://github.com/Dreamacro/maxmind-geoip/releases/latest/download/Country.mmdb"
 )
 
 type GeodataStatus struct {
@@ -66,6 +67,7 @@ func (a *App) EnsureGeodata() error {
 	}()
 
 	files := []geodataFile{
+		{Name: "Country.mmdb", URL: countryMMDBURL},
 		{Name: "GeoSite.dat", URL: geositeURL},
 		{Name: "geoip.metadb", URL: geoipURL},
 	}

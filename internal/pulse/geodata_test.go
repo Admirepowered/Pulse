@@ -12,11 +12,15 @@ func TestEnsureGeodataMovesFromCurrentDirToDataDir(t *testing.T) {
 
 	geositeSrc := filepath.Join(workDir, "GeoSite.dat")
 	geoipSrc := filepath.Join(workDir, "geoip.metadb")
+	mmdbSrc := filepath.Join(workDir, "Country.mmdb")
 	if err := os.WriteFile(geositeSrc, []byte("geosite-content"), 0o644); err != nil {
 		t.Fatalf("write geosite: %v", err)
 	}
 	if err := os.WriteFile(geoipSrc, []byte("geoip-content"), 0o644); err != nil {
 		t.Fatalf("write geoip: %v", err)
+	}
+	if err := os.WriteFile(mmdbSrc, []byte("mmdb-content"), 0o644); err != nil {
+		t.Fatalf("write mmdb: %v", err)
 	}
 
 	origWD, err := os.Getwd()
@@ -37,6 +41,7 @@ func TestEnsureGeodataMovesFromCurrentDirToDataDir(t *testing.T) {
 	}
 
 	for name, want := range map[string]string{
+		"Country.mmdb": "mmdb-content",
 		"GeoSite.dat":  "geosite-content",
 		"geoip.metadb": "geoip-content",
 	} {

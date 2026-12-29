@@ -172,10 +172,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p build/bin
+          curl -fL --retry 3 --retry-delay 2 -o build/bin/Country.mmdb \
+            https://github.com/Dreamacro/maxmind-geoip/releases/latest/download/Country.mmdb
           curl -fL --retry 3 --retry-delay 2 -o build/bin/GeoSite.dat \
             https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat
           curl -fL --retry 3 --retry-delay 2 -o build/bin/geoip.metadb \
             https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb
+          test -s build/bin/Country.mmdb
           test -s build/bin/GeoSite.dat
           test -s build/bin/geoip.metadb
 
@@ -209,13 +212,13 @@ jobs:
             windows)
               sevenzip="$(find_7z)"
               for name in "$(make print-windows-app-embedded-artifact)" "$(make print-windows-service-embedded-artifact)"; do
-                (cd build/bin && "$sevenzip" a -tzip "../../release/$name.zip" "$name" GeoSite.dat geoip.metadb)
+                (cd build/bin && "$sevenzip" a -tzip "../../release/$name.zip" "$name" Country.mmdb GeoSite.dat geoip.metadb)
               done
               ;;
             linux)
               name="${{ steps.artifact.outputs.name }}"
               chmod +x "build/bin/$name"
-              tar -C build/bin -czf "release/$name.tar.gz" "$name" GeoSite.dat geoip.metadb
+              tar -C build/bin -czf "release/$name.tar.gz" "$name" Country.mmdb GeoSite.dat geoip.metadb
               ;;
             macos)
               name="${{ steps.artifact.outputs.name }}"
@@ -223,10 +226,10 @@ jobs:
               app_dir="$(find build/bin -maxdepth 1 -name '*.app' -type d | head -n 1)"
               if [ -n "$app_dir" ]; then
                 mkdir -p "$app_dir/Contents/Resources"
-                cp build/bin/GeoSite.dat build/bin/geoip.metadb "$app_dir/Contents/Resources/"
-                (cd build/bin && "$sevenzip" a -tzip "../../release/$name.zip" "$(basename "$app_dir")" GeoSite.dat geoip.metadb)
+                cp build/bin/Country.mmdb build/bin/GeoSite.dat build/bin/geoip.metadb "$app_dir/Contents/Resources/"
+                (cd build/bin && "$sevenzip" a -tzip "../../release/$name.zip" "$(basename "$app_dir")" Country.mmdb GeoSite.dat geoip.metadb)
               else
-                (cd build/bin && "$sevenzip" a -tzip "../../release/$name.zip" "$name" GeoSite.dat geoip.metadb)
+                (cd build/bin && "$sevenzip" a -tzip "../../release/$name.zip" "$name" Country.mmdb GeoSite.dat geoip.metadb)
               fi
               ;;
           esac

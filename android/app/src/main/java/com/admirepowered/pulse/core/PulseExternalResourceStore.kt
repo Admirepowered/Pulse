@@ -28,6 +28,10 @@ object PulseExternalResourceStore {
 
     private val resources = listOf(
         ExternalResource(
+            name = "Country.mmdb",
+            url = "https://github.com/Dreamacro/maxmind-geoip/releases/latest/download/Country.mmdb",
+        ),
+        ExternalResource(
             name = "GeoSite.dat",
             url = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat",
         ),

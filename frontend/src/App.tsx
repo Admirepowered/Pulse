@@ -527,10 +527,28 @@ function App() {
         refreshPageData(tab).catch(() => undefined);
         const timer = window.setInterval(() => {
             refreshSnapshot().catch(() => undefined);
-            refreshPageData(tab).catch(() => undefined);
-        }, tab === 'logs' || tab === 'connections' || tab === 'dashboard' ? 2000 : 4500);
+            if (tab !== 'logs') {
+                refreshPageData(tab).catch(() => undefined);
+            }
+        }, tab === 'connections' || tab === 'dashboard' ? 2000 : 4500);
         return () => window.clearInterval(timer);
     }, [refreshPageData, refreshSnapshot, tab]);
+
+    useEffect(() => {
+        const cancelLog = EventsOn('pulse:log', (entry: unknown) => {
+            if (!entry || typeof entry !== 'object') return;
+            const line = entry as LogLine;
+            if (!line.message) return;
+            setLogs((prev) => {
+                const next = prev.length >= 1000 ? prev.slice(prev.length - 999) : prev.slice();
+                next.push(line);
+                return next;
+            });
+        });
+        return () => {
+            if (typeof cancelLog === 'function') cancelLog();
+        };
+    }, []);
 
     useEffect(() => {
         const cancel = EventsOn('pulse:state-changed', () => {
@@ -852,7 +870,7 @@ function App() {
                         connections={connectionSnapshot}
                         t={t}
                         onRestart={() => run(RestartCore, t('coreRestarted'))}
-                        onOpenMihomo={() => run(() => OpenURL('https://github.com/MetaCubeX/mihomo/tree/Meta'))}
+                        onOpenMihomo={() => run(() => OpenURL('https://github.com/Admirepowered/clash'))}
                         onExit={() => run(ExitKeepServiceRunning)}
                     />
                 )}
@@ -928,7 +946,14 @@ function App() {
                     />
                 )}
 
-                {tab === 'logs' && <LogsPage logs={logs.length ? logs : snapshot.recentLogs}/>}
+                {tab === 'logs' && (
+                    <LogsPage
+                        logs={logs.length ? logs : snapshot.recentLogs}
+                        serviceLogUrl={snapshot.serviceLogUrl}
+                        onOpenUrl={(url) => run(() => OpenURL(url))}
+                        onClear={() => setLogs([])}
+                    />
+                )}
 
                 {tab === 'tun' && (
                     <TunPage

@@ -205,10 +205,19 @@ func setServiceAutoStart(dataDir string, settings Settings, enabled bool) error 
 	if _, err := writeCoreServiceConfig(dataDir, settings, runtimeConfig); err != nil {
 		return err
 	}
-	if err := deleteServiceIfExists(manager, startupServiceName, 8*time.Second); err != nil {
-		return fmt.Errorf("remove old startup service: %w", err)
+	if err := ensureStartupServiceRegistered(manager, servicePath, 8*time.Second); err != nil {
+		return err
 	}
+	if err := ensureCoreServiceRegistered(servicePath, true); err != nil {
+		return err
+	}
+	if err := startRegisteredService(coreServiceName); err != nil {
+		return err
+	}
+	return nil
+}
 
+func ensureStartupServiceRegistered(manager *mgr.Mgr, servicePath string, timeout time.Duration) error {
 	config := mgr.Config{
 		ServiceType:      windows.SERVICE_WIN32_OWN_PROCESS,
 		StartType:        mgr.StartAutomatic,
@@ -218,17 +227,34 @@ func setServiceAutoStart(dataDir string, settings Settings, enabled bool) error 
 		BinaryPathName:   servicePath,
 		DelayedAutoStart: false,
 	}
-	service, err := manager.CreateService(startupServiceName, servicePath, config)
+	service, err := manager.OpenService(startupServiceName)
+	if err == nil {
+		updateErr := service.UpdateConfig(config)
+		service.Close()
+		if updateErr == nil {
+			return nil
+		}
+		if !errors.Is(updateErr, windows.ERROR_SERVICE_MARKED_FOR_DELETE) {
+			return fmt.Errorf("update startup service: %w", updateErr)
+		}
+		if waitErr := waitForServiceDeleted(manager, startupServiceName, timeout); waitErr != nil {
+			return fmt.Errorf("wait for old startup service deletion: %w", waitErr)
+		}
+	} else if !errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+		return fmt.Errorf("open startup service: %w", err)
+	}
+
+	service, err = manager.CreateService(startupServiceName, servicePath, config)
+	if errors.Is(err, windows.ERROR_SERVICE_MARKED_FOR_DELETE) {
+		if waitErr := waitForServiceDeleted(manager, startupServiceName, timeout); waitErr != nil {
+			return fmt.Errorf("create startup service: %w", err)
+		}
+		service, err = manager.CreateService(startupServiceName, servicePath, config)
+	}
 	if err != nil {
 		return fmt.Errorf("create startup service: %w", err)
 	}
-	defer service.Close()
-	if err := ensureCoreServiceRegistered(servicePath, true); err != nil {
-		return err
-	}
-	if err := startRegisteredService(coreServiceName); err != nil {
-		return err
-	}
+	service.Close()
 	return nil
 }
 
@@ -435,21 +461,43 @@ func deleteServiceIfExists(manager *mgr.Mgr, name string, timeout time.Duration)
 	if err != nil {
 		return fmt.Errorf("open service %s: %w", name, err)
 	}
-	defer service.Close()
 	status, queryErr := service.Query()
 	if queryErr == nil && status.State != svc.Stopped {
 		if _, err := service.Control(svc.Stop); err != nil &&
 			!errors.Is(err, windows.ERROR_SERVICE_NOT_ACTIVE) {
+			service.Close()
 			return fmt.Errorf("stop service %s: %w", name, err)
 		}
 		if err := waitForServiceState(service, svc.Stopped, timeout); err != nil {
+			service.Close()
 			return fmt.Errorf("wait for service %s stopped: %w", name, err)
 		}
 	}
-	if err := service.Delete(); err != nil {
-		return fmt.Errorf("delete service %s: %w", name, err)
+	deleteErr := service.Delete()
+	// Close the handle before waiting so SCM can actually purge the service entry.
+	service.Close()
+	if deleteErr != nil && !errors.Is(deleteErr, windows.ERROR_SERVICE_MARKED_FOR_DELETE) {
+		return fmt.Errorf("delete service %s: %w", name, deleteErr)
 	}
+	_ = waitForServiceDeleted(manager, name, timeout)
 	return nil
+}
+
+func waitForServiceDeleted(manager *mgr.Mgr, name string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		svcHandle, err := manager.OpenService(name)
+		if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+			return nil
+		}
+		if err == nil {
+			svcHandle.Close()
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("service %s is still marked for deletion (close Services/Task Manager if open)", name)
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
 }
 
 func configureServiceRecovery(service *mgr.Service) error {
@@ -584,3 +632,4 @@ func removeStartupServiceFiles(dataDir string) error {
 	_ = os.Remove(versionPath)
 	return nil
 }
+

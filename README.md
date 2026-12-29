@@ -1,191 +1,120 @@
-# Pulse Proxy
+# Pulse C (Pure-C Clash Core + CUI Desktop Client)
 
-一个用 C 写的本地代理：
+`c-cui` 分支基于原 C 分支代码，使用纯 **C11** 完整重写 Clash 核心引擎，并集成零依赖原生跨平台 UI 库 [CUI](https://github.com/yappologistic/CUI)（`third_party/cui`），构建轻量、无 WebView/Electron 依赖的跨平台代理客户端（支持 Windows / Linux / macOS）。
 
-- 本地提供 `SOCKS5` / `HTTP` / `mixed` 入站
-- 远端按统一协议出站接口调度
-- 支持 `TCP`
-- 支持 `VLESS TCP`
-- 支持 `VLESS TLS + WebSocket`
-- 支持 `Shadowsocks TCP AEAD`
-- 支持 `VMess TCP`
-- 支持 `VMess TLS + WebSocket`
-- 支持 `Trojan TLS`
-- 支持 `Trojan TLS + WebSocket`
-- 支持 `Hysteria2 QUIC + HTTP/3` 认证和 TCP 转发
-- 支持主配置加载其他配置文件
-- 支持 `rules` 规则匹配选择 `proxy` / `direct` / `reject`
-- 支持订阅下载命令 `vless sub`
-- 已为 `SS / SSR / VMess / TUIC / AnyTLS` 预留统一配置、订阅识别和出站扩展位
+## 核心特性
 
-当前可运行的出站协议：
+### 1. 纯 C 重写 Clash 引擎 (`libpulse_clash_core`)
+- **标准 Clash YAML 解析器** (`src/clash/yaml_parser.c`)：纯 C 零第三方 YAML 依赖，支持块状与流式（`{ ... }` / `[ ... ]`）语法、Unicode `\U`/`\u` Emoji 节点名解码、字符串/数字端口、`proxies`、`proxy-groups`、`rules`、`hosts`、`dns`。
+- **完整代理出站协议**：
+  - `Shadowsocks` (AEAD TCP)
+  - `VMess` (TCP / TLS + WebSocket)
+  - `VLESS` (TCP / TLS + WebSocket)
+  - `Trojan` (TLS / TLS + WebSocket)
+  - `Hysteria2` (QUIC + HTTP/3，当构建环境具备 OpenSSL QUIC + `libnghttp3` 时自动启用)
+  - `AnyTLS` / `TUIC` / `ShadowsocksR`
+  - `SOCKS5` / `HTTP` 上游出站 (`src/outbounds/socks_http.c`)
+  - `DIRECT` / `REJECT`
+- **Clash 策略组与分流规则引擎** (`src/clash/rules.c`、`src/clash/hosts.c`)：
+  - 策略组：`select`、`url-test`、`fallback`、`load-balance`、`relay`（及自动生成的 `GLOBAL` 组）
+  - 规则类型：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`IP-CIDR6`、`SRC-IP-CIDR`、`GEOIP`（内置标准 MaxMind DB v2 `Country.mmdb` 解析器 `src/core/mmdb.c`）、`DST-PORT`、`SRC-PORT`、`NETWORK`、`PROCESS-NAME`、复合逻辑规则 `AND` / `OR` / `NOT` 以及 `MATCH`
+  - 静态 `hosts` 映射：支持精确 / `+.` / `*.` / `.` 匹配、多 IP、以及链式 CNAME 别名解析与环路保护
+  - 实时路由模式切换：`rule` / `global` / `direct`
+- **多协议入站与运行时** (`src/clash/engine.c`)：
+  - 并发 `mixed-port`（自动识别 HTTP 转发 / HTTPS CONNECT / SOCKS5）、独立 `port` / `socks-port`
+  - 实时上传/下载速率采样、60 秒流量趋势历史、活动连接追踪与单条/全部断开
+  - 真实端到端并发节点延迟测试（基于本地 loopback socket pair 穿过目标代理发起真实 HTTP 204 探测）
+  - 2000 条环形日志缓冲区与实时订阅分发
+- **Clash 兼容 HTTP RESTful 控制端** (`src/clash/controller.c`)：
+  - 支持 CORS 与 `Authorization: Bearer <secret>` / `?token=<secret>` 鉴权
+  - `GET /`、`GET /version`、`GET/PATCH/PUT /configs`、`GET /proxies`、`PUT /proxies/:name`、`GET /proxies/:name/delay`、`GET /rules`、`GET/DELETE /connections`、`GET /traffic`
+  - **共享端口流式访问日志**：`GET /logs/recent`（支持纯文本、JSON、`?stream=1` 实时 chunked 流、`?format=sse`、`?format=ndjson` 以及 `level`/`source`/`tail` 过滤）
+- **订阅管理与系统代理** (`src/clash/profiles.c`、`src/clash/sysproxy.c`)：
+  - 持久化 `store.ini` 配置存储、HTTPS/HTTP 订阅下载（OpenSSL + 代理 + 重定向 + `Subscription-Userinfo` 流量解析）、`Country.mmdb` 自动发现
+  - 跨平台系统代理设置（Windows WinINet/Registry、macOS `networksetup`、Linux `gsettings`）
 
-- `SS`
-- `VMess`
-- `VLESS`
-- `Trojan`
-- `Hysteria2`
-- `direct`
+### 2. 原生跨平台 CUI 桌面端 (`pulse_cui`)
+- 基于 `third_party/cui`（Win32 / Cocoa / X11 原生窗口，OpenGL/GPU + 软件渲染自动回退，内置系统 CJK 字体回退）
+- 7 个完整页面：**仪表盘**（KPI + 实时流量图 + 快捷开关 + 最新日志）、**代理节点**（分组切换 + 节点卡片网格 + 单独/批量测速）、**订阅与配置**（订阅链接导入/更新/流量进度 + 本地 YAML 文件选择器）、**分流规则**（规则搜索 + 实时域名路由命中测试器）、**活动连接**、**实时日志**（与控制端共享 HTTP 流式日志栏 + 级别筛选 + 暂停/继续流）、**偏好设置**（端口/控制端/Secret/GeoIP 路径/跟随系统·浅色·深色主题与主题色）
 
-当前已接入配置模型但尚未完整实现运行时转发的协议：
+### 3. 命令行与兼容产物
+- `pulse_cui`：原生跨平台图形客户端（亦支持 `--config <yaml>`、`--data-dir <dir>`、`--dark`、`--screenshot-dir <dir>`）
+- `pulse_clash`：无界面纯 C Clash CLI 运行器
+- `vless_proxy`：保留原 C 分支兼容 CLI 工具
+- `pulse_tests`：CTest 自动化单元与集成测试套件
 
-- `SSR`
-- `TUIC`
-- `AnyTLS`
-
-当前不支持或未完整支持：
-
-- `UDP ASSOCIATE`
-- `flow` / XTLS / REALITY
-- `client-fingerprint` 的 uTLS 指纹模拟
-- `Hysteria2` 的 UDP 转发
-- `SSR / TUIC / AnyTLS` 的完整运行时出站握手
-- `Shadowsocks` 的插件模式、UDP、AEAD-2022
-- `VMess AEAD` 请求头、UDP、mux、padding / authenticated-length / alterId 高级兼容
-
-## 构建
-
-Windows:
-
-```bash
-make
-```
-
-Linux:
-
-```bash
-bash scripts/build_linux_deps.sh
-make OBJ_DIR=obj/linux BIN_DIR=bin/linux
-```
-
-## 运行
-
-默认读取：
+## 目录结构
 
 ```text
-config/config.toml
+src/
+  clash/          # 纯 C Clash 引擎（YAML解析、hosts、规则引擎、策略组、运行时、REST控制端、订阅、系统代理）
+  core/           # 跨平台网络封装、核心数据结构、MaxMind DB v2 GeoIP 解析器 (mmdb.c)
+  outbounds/      # SS / VMess / VLESS / Trojan / Hysteria2 / AnyTLS / SOCKS5 / HTTP 出站实现
+  inbounds/       # 兼容入站模块
+  manager/        # 原 C 分支 TOML 配置管理（供 vless_proxy 使用）
+  app/            # pulse_clash CLI (clash_cli.c) 与原 vless_proxy 入口
+  ui/             # CUI 跨平台桌面应用 (pulse_cui.c)
+tests/            # CTest 单元测试与端到端集成测试 (test_clash.c)
+third_party/cui/  # CUI 原生跨平台 UI 库子模块
 ```
 
-启动代理：
+## 构建指南
+
+克隆时请包含子模块：
 
 ```bash
-bin/vless_proxy.exe run
+git clone --recurse-submodules -b c-cui <repo-url>
 ```
 
-或指定配置：
+### Windows (MSYS2 MinGW64 + CMake + Ninja)
+
+```powershell
+cmake -S . -B build-windows -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build-windows
+ctest --test-dir build-windows --output-on-failure
+```
+
+构建产物位于 `bin/`：`pulse_cui.exe`、`pulse_clash.exe`、`vless_proxy.exe`、`pulse_tests.exe`。
+
+### Linux (Ubuntu / Debian)
 
 ```bash
-bin/vless_proxy.exe run path/to/config.toml
+sudo apt-get install -y build-essential cmake ninja-build pkg-config \
+  libssl-dev zlib1g-dev libx11-dev libxcursor-dev libxrandr-dev \
+  libxi-dev libxext-dev libgl1-mesa-dev libfontconfig1-dev
+cmake -S . -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build-linux
+ctest --test-dir build-linux --output-on-failure
 ```
 
-下载订阅：
+### macOS
 
 ```bash
-bin/vless_proxy.exe sub https://example.com/sub
-bin/vless_proxy.exe sub https://example.com/sub --proxy
-bin/vless_proxy.exe sub https://example.com/sub --proxy 127.0.0.1:1081
+brew install cmake ninja pkg-config openssl@3
+cmake -S . -B build-macos -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
+cmake --build build-macos
+ctest --test-dir build-macos --output-on-failure
 ```
 
-说明：
+## 快速运行
 
-- `vless run` 才会真正启动代理服务
-- `vless sub URL --proxy` 不带地址时，默认走已经运行的本地 `127.0.0.1:1080`
-- `vless sub URL --proxy host:port` 会改为走指定的 SOCKS5 代理下载订阅
-- 订阅返回值会按 base64 文本解码，再解析 `ss://` / `vmess://` / `vless://` / `hysteria2://` / `trojan://`
-- 保存路径为 `config/<订阅域名>.toml`
+### 启动图形界面 (`pulse_cui`)
 
-## 源码目录
-
-- `src/app`:
-  程序入口
-- `src/core`:
-  平台适配、公共数据模型、公共 IO
-- `src/inbounds`:
-  入站监听、HTTP/SOCKS5/mixed 握手
-- `src/outbounds`:
-  协议出站实现与公共流层
-- `src/manager`:
-  配置加载、订阅管理
-
-## 配置模型
-
-主配置文件负责：
-
-- `[local]`
-- `[main]`
-- `[rules.*]`
-- `[regions.*]`
-- 本地手写的 `[endpoints.*]`
-- `include = [...]`
-
-被 `include` 的外部配置文件只建议放：
-
-- `[endpoints.<key>]`
-- `[endpoints.<key>.ws-opts]`
-
-外部配置允许数字键，例如：
-
-```toml
-[endpoints.0]
-type = "vless"
-...
+```bash
+./bin/pulse_cui
+# 或直接预载入指定 Clash YAML 配置：
+./bin/pulse_cui --config /path/to/config.yaml
 ```
 
-然后在主配置里可以这样引用：
+### 启动命令行版 Clash 核心 (`pulse_clash`)
 
-```toml
-[main]
-include = ["subscription.example.toml"]
-endpoint = "subscription.example[0]"
+```bash
+./bin/pulse_clash -f /path/to/config.yaml -p 7890 -c 127.0.0.1:9090 -m /path/to/Country.mmdb
 ```
 
-## 规则
+访问实时流式日志接口：
 
-规则仅在主配置文件里生效，例如：
-
-```toml
-[rules.direct-cn]
-action = "direct"
-domain-suffixes = ["qq.com", "bilibili.com"]
-
-[rules.proxy-openai]
-action = "proxy"
-endpoint = "subscription.example[0]"
-domains = ["api.openai.com", "*.openai.com"]
-
-[regions.cn]
-cidrs = ["1.0.1.0/24", "223.5.5.0/24"]
-
-[rules.resolve-cn]
-action = "direct"
-region = "cn"
-resolve = true
+```bash
+curl -N "http://127.0.0.1:9090/logs/recent?stream=1"
 ```
-
-支持字段：
-
-- `[local].type = "socks5" | "http" | "mixed"`
-- `action = "proxy" | "direct" | "reject"`
-- `endpoint = "name"` 或 `endpoint = "imported-file[0]"`
-- `domains = [...]`
-- `domain-suffixes = [...]`
-- `domain-keywords = [...]`
-- `region = "name"`
-- `resolve = true`
-
-匹配逻辑：
-
-1. 按配置顺序从上到下匹配第一条命中的规则
-2. `domains` / `domain-suffixes` / `domain-keywords` 用于域名匹配
-3. `region + resolve = true` 会先解析域名 IP，再判断是否落在指定区域 CIDR 内
-4. 没命中规则时，走 `[main].endpoint`
-
-## 示例
-
-主配置见：
-
-- [config.toml.example](/d:/Project/Pulse/config/config.toml.example)
-
-外部订阅配置示例见：
-
-- [subscription.toml.example](/d:/Project/Pulse/config/subscription.toml.example)

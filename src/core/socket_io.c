@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "core/proxy.h"
+#include "clash/clash.h"
 
 static int recv_peek_socket(SOCKET socket_fd, uint8_t* data, size_t len) {
     int received = recv(socket_fd, (char*)data, (int)len, MSG_PEEK);
@@ -430,7 +431,12 @@ static SOCKET connect_destination_socket(const Destination* destination) {
     snprintf(port_string, sizeof(port_string), "%u", (unsigned int)destination->port);
 
     if (destination->type == DEST_ADDR_DOMAIN) {
-        if (getaddrinfo(destination->host, port_string, &hints, &result) != 0) {
+        char resolved_host[256];
+        const char* target_host = destination->host;
+        if (clash_runtime_resolve_host(destination->host, resolved_host, sizeof(resolved_host)) && resolved_host[0] != '\0') {
+            target_host = resolved_host;
+        }
+        if (getaddrinfo(target_host, port_string, &hints, &result) != 0) {
             return INVALID_SOCKET;
         }
     } else {
@@ -534,6 +540,7 @@ int proxy_direct_client(SOCKET client_socket, const ProxySession* session) {
             if (received <= 0 || send_all_socket(remote_socket, buffer, (size_t)received) != 0) {
                 break;
             }
+            clash_runtime_add_traffic((uint64_t)received, 0);
         }
 
         if (FD_ISSET(remote_socket, &read_fds)) {
@@ -541,6 +548,7 @@ int proxy_direct_client(SOCKET client_socket, const ProxySession* session) {
             if (received <= 0 || send_all_socket(client_socket, buffer, (size_t)received) != 0) {
                 break;
             }
+            clash_runtime_add_traffic(0, (uint64_t)received);
         }
     }
 

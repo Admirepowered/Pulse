@@ -20,6 +20,8 @@ int proxy_vmess_client(SOCKET client_socket, const EndpointConfig* endpoint, con
 int proxy_trojan_client(SOCKET client_socket, const EndpointConfig* endpoint, const ProxySession* session);
 int proxy_tuic_client(SOCKET client_socket, const EndpointConfig* endpoint, const ProxySession* session);
 int proxy_anytls_client(SOCKET client_socket, const EndpointConfig* endpoint, const ProxySession* session);
+int proxy_socks5_client(SOCKET client_socket, const EndpointConfig* endpoint, const ProxySession* session);
+int proxy_http_client(SOCKET client_socket, const EndpointConfig* endpoint, const ProxySession* session);
 int proxy_direct_client(SOCKET client_socket, const ProxySession* session);
 
 int detect_and_handle_inbound(SOCKET client_socket, InboundType configured_type, ProxySession* session);

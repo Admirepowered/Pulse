@@ -33,7 +33,9 @@ typedef enum {
     ENDPOINT_TYPE_VMESS,
     ENDPOINT_TYPE_TROJAN,
     ENDPOINT_TYPE_TUIC,
-    ENDPOINT_TYPE_ANYTLS
+    ENDPOINT_TYPE_ANYTLS,
+    ENDPOINT_TYPE_SOCKS5,
+    ENDPOINT_TYPE_HTTP
 } EndpointType;
 
 typedef struct {
@@ -118,9 +120,26 @@ typedef struct {
 } AnyTlsOptions;
 
 typedef struct {
+    bool enabled;
+    char username[128];
+    char password[128];
+    bool tls;
+    char servername[CONFIG_VALUE_LEN];
+} Socks5Options;
+
+typedef struct {
+    bool enabled;
+    char username[128];
+    char password[128];
+    bool tls;
+    char servername[CONFIG_VALUE_LEN];
+} HttpOutboundOptions;
+
+typedef struct {
     char key[ENDPOINT_NAME_LEN];
     char name[ENDPOINT_LABEL_LEN];
     char source_alias[ENDPOINT_NAME_LEN];
+    char dialer_proxy[ENDPOINT_LABEL_LEN];
     EndpointType type;
     bool enabled;
     bool imported;
@@ -128,6 +147,7 @@ typedef struct {
     int port;
     bool udp;
     bool skip_cert_verify;
+    int delay_ms;
     VlessOptions vless;
     Hysteria2Options hysteria2;
     TrojanOptions trojan;
@@ -136,6 +156,8 @@ typedef struct {
     VMessOptions vmess;
     TuicOptions tuic;
     AnyTlsOptions anytls;
+    Socks5Options socks5;
+    HttpOutboundOptions http;
 } EndpointConfig;
 
 typedef struct {

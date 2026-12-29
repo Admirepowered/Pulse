@@ -1,18 +1,21 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(PulseProxy C)
+project(PulseCClash C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS ON)
 
 include(CheckIncludeFile)
+include(CTest)
 
 find_package(PkgConfig REQUIRED)
 find_package(Threads REQUIRED)
+find_package(ZLIB QUIET)
 
 pkg_check_modules(PULSE_OPENSSL REQUIRED IMPORTED_TARGET openssl)
 pkg_check_modules(PULSE_NGHTTP3 REQUIRED IMPORTED_TARGET libnghttp3)
+pkg_check_modules(PULSE_ZLIB IMPORTED_TARGET zlib)
 
 set(CMAKE_REQUIRED_INCLUDES ${PULSE_OPENSSL_INCLUDE_DIRS})
 set(CMAKE_REQUIRED_DEFINITIONS ${PULSE_OPENSSL_CFLAGS_OTHER})
@@ -24,8 +27,12 @@ if(NOT PULSE_OPENSSL_HAS_QUIC)
     message(FATAL_ERROR "OpenSSL QUIC headers were not found; Hysteria2 build requires openssl/quic.h")
 endif()
 
-add_executable(vless_proxy
-    src/app/main.c
+option(PULSE_BUILD_CUI "Build the CUI cross-platform desktop application" ON)
+option(PULSE_BUILD_TESTS "Build Pulse C Clash test suite" ON)
+set(PULSE_CUI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cui" CACHE PATH "Path to CUI library")
+
+# --- Core Pure-C Clash Engine Library ---
+add_library(pulse_clash_core STATIC
     src/core/pulse.c
     src/core/android_tls_align.c
     src/core/mmdb.c
@@ -37,33 +44,80 @@ add_executable(vless_proxy
     src/outbounds/protocol_helpers.c
     src/outbounds/anytls.c
     src/outbounds/shadowsocks.c
+    src/outbounds/socks_http.c
     src/outbounds/stubs.c
     src/outbounds/trojan.c
     src/outbounds/vmess.c
     src/outbounds/vless.c
     src/outbounds/hysteria2.c
+    src/clash/hosts.c
+    src/clash/rules.c
+    src/clash/yaml_parser.c
+    src/clash/engine.c
+    src/clash/controller.c
+    src/clash/profiles.c
+    src/clash/sysproxy.c
 )
 
-target_include_directories(vless_proxy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
-target_compile_definitions(vless_proxy PRIVATE PULSE_HAVE_HYSTERIA2=1 NGHTTP3_STATICLIB)
-target_link_libraries(vless_proxy PRIVATE PkgConfig::PULSE_OPENSSL PkgConfig::PULSE_NGHTTP3)
+target_include_directories(pulse_clash_core PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/core
+)
+target_compile_definitions(pulse_clash_core PUBLIC PULSE_HAVE_HYSTERIA2=1 NGHTTP3_STATICLIB)
+target_link_libraries(pulse_clash_core PUBLIC PkgConfig::PULSE_OPENSSL PkgConfig::PULSE_NGHTTP3)
 
 if(MSVC)
-    target_compile_options(vless_proxy PRIVATE /W4)
+    target_compile_options(pulse_clash_core PRIVATE /W4)
 else()
-    target_compile_options(vless_proxy PRIVATE -Wall -Wextra -O2)
+    target_compile_options(pulse_clash_core PRIVATE -Wall -Wextra -O2)
 endif()
 
 if(WIN32)
-    target_link_libraries(vless_proxy PRIVATE ws2_32)
+    target_link_libraries(pulse_clash_core PUBLIC ws2_32 wininet advapi32)
 else()
-    target_link_libraries(vless_proxy PRIVATE Threads::Threads)
+    target_link_libraries(pulse_clash_core PUBLIC Threads::Threads)
 endif()
 
-set_target_properties(vless_proxy PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/bin"
-)
+# --- 1. Pure-C Clash CLI (pulse_clash) ---
+add_executable(pulse_clash src/app/clash_cli.c)
+target_link_libraries(pulse_clash PRIVATE pulse_clash_core)
+set_target_properties(pulse_clash PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/bin")
 
+# --- 2. Legacy vless_proxy CLI (preserved from c branch) ---
+add_executable(vless_proxy src/app/main.c)
+target_link_libraries(vless_proxy PRIVATE pulse_clash_core)
+set_target_properties(vless_proxy PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/bin")
+
+# --- 3. Cross-Platform CUI Desktop App (pulse_cui) ---
+if(PULSE_BUILD_CUI AND EXISTS "${PULSE_CUI_DIR}/CMakeLists.txt")
+    set(CUI_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(CUI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    add_subdirectory("${PULSE_CUI_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/cui")
+
+    add_executable(pulse_cui src/ui/pulse_cui.c)
+    target_link_libraries(pulse_cui PRIVATE pulse_clash_core cui::cui)
+    if(PULSE_ZLIB_FOUND)
+        target_compile_definitions(pulse_cui PRIVATE PULSE_HAVE_ZLIB=1)
+        target_link_libraries(pulse_cui PRIVATE PkgConfig::PULSE_ZLIB)
+    elseif(ZLIB_FOUND)
+        target_compile_definitions(pulse_cui PRIVATE PULSE_HAVE_ZLIB=1)
+        target_link_libraries(pulse_cui PRIVATE ZLIB::ZLIB)
+    endif()
+    set_target_properties(pulse_cui PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/bin")
+    if(COMMAND cui_app_target)
+        cui_app_target(pulse_cui)
+    endif()
+endif()
+
+# --- 4. CTest Automated Test Suite ---
+if(PULSE_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_clash.c")
+    add_executable(pulse_tests tests/test_clash.c)
+    target_link_libraries(pulse_tests PRIVATE pulse_clash_core)
+    set_target_properties(pulse_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/bin")
+    add_test(NAME pulse_clash_unit_tests COMMAND pulse_tests)
+endif()
+
+# Copy MinGW runtime DLLs alongside built executables on Windows
 if(WIN32)
     get_filename_component(PULSE_TOOLCHAIN_BIN_DIR "${CMAKE_C_COMPILER}" DIRECTORY)
     set(PULSE_RUNTIME_DLLS
@@ -75,13 +129,14 @@ if(WIN32)
         libstdc++-6.dll
         zlib1.dll
     )
-
     foreach(pulse_dll IN LISTS PULSE_RUNTIME_DLLS)
-        add_custom_command(TARGET vless_proxy POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${PULSE_TOOLCHAIN_BIN_DIR}/${pulse_dll}"
-                "$<TARGET_FILE_DIR:vless_proxy>/${pulse_dll}"
-            VERBATIM
-        )
+        if(EXISTS "${PULSE_TOOLCHAIN_BIN_DIR}/${pulse_dll}")
+            add_custom_command(TARGET pulse_clash POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${PULSE_TOOLCHAIN_BIN_DIR}/${pulse_dll}"
+                    "$<TARGET_FILE_DIR:pulse_clash>/${pulse_dll}"
+                VERBATIM
+            )
+        endif()
     endforeach()
 endif()

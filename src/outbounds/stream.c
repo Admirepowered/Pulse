@@ -9,6 +9,11 @@
 #include <openssl/rand.h>
 #include <openssl/sha.h>
 #include "outbounds/stream.h"
+#include "clash/clash.h"
+#if !PLATFORM_IS_WINDOWS
+#include <errno.h>
+#include <fcntl.h>
+#endif
 
 #define WS_GUID "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -280,12 +285,90 @@ static int load_system_verify_locations(SSL_CTX* ctx) {
     return loaded ? 0 : -1;
 }
 
+static int connect_with_timeout(SOCKET fd, const struct sockaddr* addr, int addrlen, int timeout_ms) {
+#if PLATFORM_IS_WINDOWS
+    u_long mode = 1;
+    if (ioctlsocket(fd, FIONBIO, &mode) != 0) {
+        return connect(fd, addr, addrlen);
+    }
+    int rc = connect(fd, addr, addrlen);
+    if (rc == 0) {
+        mode = 0;
+        ioctlsocket(fd, FIONBIO, &mode);
+        return 0;
+    }
+    int err = WSAGetLastError();
+    if (err != WSAEWOULDBLOCK && err != WSAEINPROGRESS) {
+        mode = 0;
+        ioctlsocket(fd, FIONBIO, &mode);
+        return -1;
+    }
+    fd_set wfds, efds;
+    FD_ZERO(&wfds);
+    FD_ZERO(&efds);
+    FD_SET(fd, &wfds);
+    FD_SET(fd, &efds);
+    struct timeval tv;
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    rc = select(0, NULL, &wfds, &efds, &tv);
+    mode = 0;
+    ioctlsocket(fd, FIONBIO, &mode);
+    if (rc <= 0 || !FD_ISSET(fd, &wfds)) {
+        return -1;
+    }
+    int so_err = 0;
+    int so_len = (int)sizeof(so_err);
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char*)&so_err, &so_len) != 0 || so_err != 0) {
+        return -1;
+    }
+    return 0;
+#else
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        return connect(fd, addr, addrlen);
+    }
+    int rc = connect(fd, addr, (socklen_t)addrlen);
+    if (rc == 0) {
+        fcntl(fd, F_SETFL, flags);
+        return 0;
+    }
+    if (errno != EINPROGRESS) {
+        fcntl(fd, F_SETFL, flags);
+        return -1;
+    }
+    fd_set wfds;
+    FD_ZERO(&wfds);
+    FD_SET(fd, &wfds);
+    struct timeval tv;
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    rc = select((int)(fd + 1), NULL, &wfds, NULL, &tv);
+    fcntl(fd, F_SETFL, flags);
+    if (rc <= 0) {
+        return -1;
+    }
+    int so_err = 0;
+    socklen_t so_len = sizeof(so_err);
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 || so_err != 0) {
+        return -1;
+    }
+    return 0;
+#endif
+}
+
 SOCKET connect_tcp_socket(const char* host, int port) {
     struct addrinfo hints;
     struct addrinfo* result = NULL;
     struct addrinfo* item = NULL;
     char port_string[16];
+    char resolved_host[256];
+    const char* target_host = host;
     SOCKET socket_fd = INVALID_SOCKET;
+
+    if (clash_runtime_resolve_host(host, resolved_host, sizeof(resolved_host)) && resolved_host[0] != '\0') {
+        target_host = resolved_host;
+    }
 
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC;
@@ -294,7 +377,7 @@ SOCKET connect_tcp_socket(const char* host, int port) {
 
     snprintf(port_string, sizeof(port_string), "%d", port);
 
-    if (getaddrinfo(host, port_string, &hints, &result) != 0) {
+    if (getaddrinfo(target_host, port_string, &hints, &result) != 0) {
         return INVALID_SOCKET;
     }
 
@@ -304,7 +387,7 @@ SOCKET connect_tcp_socket(const char* host, int port) {
             continue;
         }
 
-        if (connect(socket_fd, item->ai_addr, (int)item->ai_addrlen) == 0) {
+        if (connect_with_timeout(socket_fd, item->ai_addr, (int)item->ai_addrlen, 8000) == 0) {
             break;
         }
 

@@ -2,6 +2,9 @@
 /bin/
 /obj/
 /build-windows/
+/build-linux/
+/build-macos/
+/build-c-cui/
 /CMakeCache.txt
 /CMakeFiles/
 /cmake_install.cmake

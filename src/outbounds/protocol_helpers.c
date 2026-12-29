@@ -1,5 +1,6 @@
 #include <string.h>
 #include "outbounds/protocol_helpers.h"
+#include "clash/clash.h"
 
 static uint8_t destination_type_to_stream_atyp(DestinationType type) {
     switch (type) {
@@ -98,6 +99,7 @@ int relay_remote_stream_client(SOCKET client_socket, RemoteStream* remote_stream
             if (remote_stream_send(remote_stream, buffer, (size_t)received) != 0) {
                 break;
             }
+            clash_runtime_add_traffic((uint64_t)received, 0);
         }
 
         if (remote_ready) {
@@ -109,6 +111,7 @@ int relay_remote_stream_client(SOCKET client_socket, RemoteStream* remote_stream
             if (send_all_socket(client_socket, buffer, (size_t)received) != 0) {
                 break;
             }
+            clash_runtime_add_traffic(0, (uint64_t)received);
         }
     }
 

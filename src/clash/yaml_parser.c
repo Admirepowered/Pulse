@@ -99,6 +99,23 @@ const char* clash_endpoint_type_name(EndpointType type) {
     }
 }
 
+void clash_tun_config_defaults(ClashTunConfig* cfg) {
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->enable = false;
+#if PLATFORM_IS_WINDOWS
+    snprintf(cfg->driver, sizeof(cfg->driver), "wintun");
+#else
+    snprintf(cfg->driver, sizeof(cfg->driver), "tun");
+#endif
+    snprintf(cfg->device, sizeof(cfg->device), "Pulse");
+    cfg->mtu = 9000;
+    snprintf(cfg->inet4_address, sizeof(cfg->inet4_address), "198.18.0.1/30");
+    cfg->auto_route = true;
+    cfg->auto_detect_interface = true;
+    snprintf(cfg->dns_hijack, sizeof(cfg->dns_hijack), "any:53");
+}
+
 /* --- Config lifecycle --- */
 
 ClashConfig* clash_config_create(void) {
@@ -111,6 +128,8 @@ ClashConfig* clash_config_create(void) {
     cfg->log_level = CLASH_LOG_INFO;
     snprintf(cfg->external_controller, sizeof(cfg->external_controller), "127.0.0.1:9090");
     cfg->dns_use_hosts = true;
+    snprintf(cfg->dns_upstream, sizeof(cfg->dns_upstream), "223.5.5.5:53");
+    clash_tun_config_defaults(&cfg->tun);
     return cfg;
 }
 
@@ -190,6 +209,18 @@ int clash_config_add_proxy(ClashConfig* cfg, const EndpointConfig* ep) {
     return idx;
 }
 
+bool clash_config_remove_proxy(ClashConfig* cfg, const char* name) {
+    if (!cfg || !name || !name[0]) return false;
+    int idx = clash_config_find_proxy(cfg, name);
+    if (idx < 0) return false;
+    if (idx + 1 < cfg->proxy_count) {
+        memmove(&cfg->proxies[idx], &cfg->proxies[idx + 1],
+                (size_t)(cfg->proxy_count - idx - 1) * sizeof(EndpointConfig));
+    }
+    cfg->proxy_count--;
+    return true;
+}
+
 ClashProxyGroup* clash_config_add_group(ClashConfig* cfg, const char* name, ClashGroupType type) {
     if (!cfg || !name || !name[0]) return NULL;
     int existing = clash_config_find_group(cfg, name);
@@ -230,6 +261,33 @@ int clash_group_add_member(ClashProxyGroup* group, const char* member) {
     return 0;
 }
 
+int clash_group_add_member_unique(ClashProxyGroup* group, const char* member) {
+    if (!group || !member || !member[0]) return -1;
+    for (int i = 0; i < group->member_count; ++i) {
+        if (strcmp(group->members[i], member) == 0) return 0;
+    }
+    return clash_group_add_member(group, member);
+}
+
+bool clash_group_remove_member(ClashProxyGroup* group, const char* member) {
+    if (!group || !member || !member[0]) return false;
+    for (int i = 0; i < group->member_count; ++i) {
+        if (strcmp(group->members[i], member) == 0) {
+            free(group->members[i]);
+            if (i + 1 < group->member_count) {
+                memmove(&group->members[i], &group->members[i + 1],
+                        (size_t)(group->member_count - i - 1) * sizeof(char*));
+            }
+            group->member_count--;
+            if (group->selected_index >= group->member_count) {
+                group->selected_index = group->member_count > 0 ? 0 : 0;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
 int clash_config_add_rule_line(ClashConfig* cfg, const char* line, char* err_buf, size_t err_size) {
     if (!cfg || !line || !line[0]) return -1;
     ClashRule* r = clash_rule_parse_line(line, err_buf, err_size);
@@ -245,6 +303,28 @@ int clash_config_add_rule_line(ClashConfig* cfg, const char* line, char* err_buf
         cfg->rule_cap = next;
     }
     cfg->rules[cfg->rule_count++] = r;
+    return 0;
+}
+
+int clash_config_prepend_rule_line(ClashConfig* cfg, const char* line, char* err_buf, size_t err_size) {
+    if (!cfg || !line || !line[0]) return -1;
+    ClashRule* r = clash_rule_parse_line(line, err_buf, err_size);
+    if (!r) return -1;
+    if (cfg->rule_count >= cfg->rule_cap) {
+        int next = cfg->rule_cap == 0 ? 64 : cfg->rule_cap * 2;
+        ClashRule** grown = (ClashRule**)realloc(cfg->rules, (size_t)next * sizeof(ClashRule*));
+        if (!grown) {
+            clash_rule_destroy(r);
+            return -1;
+        }
+        cfg->rules = grown;
+        cfg->rule_cap = next;
+    }
+    if (cfg->rule_count > 0) {
+        memmove(&cfg->rules[1], &cfg->rules[0], (size_t)cfg->rule_count * sizeof(ClashRule*));
+    }
+    cfg->rules[0] = r;
+    cfg->rule_count++;
     return 0;
 }
 
@@ -432,6 +512,10 @@ typedef struct {
     char flow[64];
     char fingerprint[64];
     char alpn[64];
+    char ssr_protocol[64];
+    char ssr_protocol_param[128];
+    char ssr_obfs[64];
+    char ssr_obfs_param[128];
     int alter_id;
     bool tls_set;
     bool tls_val;
@@ -487,6 +571,14 @@ static void proxy_builder_apply_kv(ProxyBuilder* b, const char* key, const char*
         snprintf(b->fingerprint, sizeof(b->fingerprint), "%s", val);
     } else if (strcasecmp_y(key, "alpn") == 0) {
         snprintf(b->alpn, sizeof(b->alpn), "%s", val);
+    } else if (strcasecmp_y(key, "protocol") == 0) {
+        snprintf(b->ssr_protocol, sizeof(b->ssr_protocol), "%s", val);
+    } else if (strcasecmp_y(key, "protocol-param") == 0) {
+        snprintf(b->ssr_protocol_param, sizeof(b->ssr_protocol_param), "%s", val);
+    } else if (strcasecmp_y(key, "obfs") == 0) {
+        snprintf(b->ssr_obfs, sizeof(b->ssr_obfs), "%s", val);
+    } else if (strcasecmp_y(key, "obfs-param") == 0) {
+        snprintf(b->ssr_obfs_param, sizeof(b->ssr_obfs_param), "%s", val);
     }
 }
 
@@ -571,11 +663,16 @@ static void proxy_builder_commit(ClashConfig* cfg, ProxyBuilder* b) {
         snprintf(b->ep.tuic.uuid, sizeof(b->ep.tuic.uuid), "%s", b->uuid);
         snprintf(b->ep.tuic.password, sizeof(b->ep.tuic.password), "%s", b->password);
         snprintf(b->ep.tuic.sni, sizeof(b->ep.tuic.sni), "%s", b->sni);
+        snprintf(b->ep.tuic.alpn, sizeof(b->ep.tuic.alpn), "%s", b->alpn);
     } else if (strcasecmp_y(b->raw_type, "ssr") == 0) {
         b->ep.type = ENDPOINT_TYPE_SHADOWSOCKSR;
         b->ep.shadowsocksr.enabled = true;
         snprintf(b->ep.shadowsocksr.method, sizeof(b->ep.shadowsocksr.method), "%s", b->cipher);
         snprintf(b->ep.shadowsocksr.password, sizeof(b->ep.shadowsocksr.password), "%s", b->password);
+        snprintf(b->ep.shadowsocksr.protocol, sizeof(b->ep.shadowsocksr.protocol), "%s", b->ssr_protocol);
+        snprintf(b->ep.shadowsocksr.protocol_param, sizeof(b->ep.shadowsocksr.protocol_param), "%s", b->ssr_protocol_param);
+        snprintf(b->ep.shadowsocksr.obfs, sizeof(b->ep.shadowsocksr.obfs), "%s", b->ssr_obfs);
+        snprintf(b->ep.shadowsocksr.obfs_param, sizeof(b->ep.shadowsocksr.obfs_param), "%s", b->ssr_obfs_param);
     } else {
         proxy_builder_reset(b);
         return;
@@ -787,6 +884,7 @@ typedef enum {
     SEC_RULES,
     SEC_HOSTS,
     SEC_DNS,
+    SEC_TUN,
     SEC_OTHER
 } YamlSection;
 
@@ -872,6 +970,8 @@ int clash_config_load_yaml_string(ClashConfig* cfg, const char* yaml_text, char*
                     section = SEC_HOSTS;
                 } else if (strcasecmp_y(key, "dns") == 0) {
                     section = SEC_DNS;
+                } else if (strcasecmp_y(key, "tun") == 0) {
+                    section = SEC_TUN;
                 } else if (vl == 0) {
                     section = SEC_OTHER;
                 } else {
@@ -1041,6 +1141,21 @@ int clash_config_load_yaml_string(ClashConfig* cfg, const char* yaml_text, char*
                 else if (strcasecmp_y(k, "use-hosts") == 0) cfg->dns_use_hosts = parse_yaml_bool(v);
                 else if (strcasecmp_y(k, "listen") == 0) snprintf(cfg->dns_listen, sizeof(cfg->dns_listen), "%s", v);
                 else if (strcasecmp_y(k, "enhanced-mode") == 0) snprintf(cfg->dns_enhanced_mode, sizeof(cfg->dns_enhanced_mode), "%s", v);
+            }
+        } else if (section == SEC_TUN) {
+            char k[128];
+            const char* vp = NULL;
+            size_t vl = 0;
+            if (split_yaml_kv(trimmed, k, sizeof(k), &vp, &vl) && vl > 0) {
+                char v[256];
+                yaml_decode_scalar(vp, vl, v, sizeof(v));
+                if (strcasecmp_y(k, "enable") == 0) cfg->tun.enable = parse_yaml_bool(v);
+                else if (strcasecmp_y(k, "driver") == 0) snprintf(cfg->tun.driver, sizeof(cfg->tun.driver), "%s", v);
+                else if (strcasecmp_y(k, "device") == 0) snprintf(cfg->tun.device, sizeof(cfg->tun.device), "%s", v);
+                else if (strcasecmp_y(k, "mtu") == 0 && atoi(v) > 0) cfg->tun.mtu = atoi(v);
+                else if (strcasecmp_y(k, "inet4-address") == 0) snprintf(cfg->tun.inet4_address, sizeof(cfg->tun.inet4_address), "%s", v);
+                else if (strcasecmp_y(k, "auto-route") == 0) cfg->tun.auto_route = parse_yaml_bool(v);
+                else if (strcasecmp_y(k, "auto-detect-interface") == 0) cfg->tun.auto_detect_interface = parse_yaml_bool(v);
             }
         }
 

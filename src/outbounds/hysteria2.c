@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include "core/proxy.h"
+#include "clash/clash.h"
 
 #if defined(PULSE_HAVE_HYSTERIA2)
 
@@ -372,6 +373,7 @@ static int hy2_android_try_udp_address(
     if (sock == -1) {
         return -1;
     }
+    clash_runtime_bind_outbound_socket((SOCKET)sock, addr->sa_family);
     if (connect(sock, addr, addr_len) != 0) {
         BIO_closesocket(sock);
         return -1;
@@ -467,6 +469,7 @@ static int create_socket_bio(const char* host, int port, BIO** out_bio, BIO_ADDR
                 host, port_string, ai->ai_family, last_error);
             continue;
         }
+        clash_runtime_bind_outbound_socket((SOCKET)sock, ai->ai_family);
 
         if (connect(sock, ai->ai_addr, (socklen_t)ai->ai_addrlen) != 0) {
             last_error = WSAGetLastError();
@@ -1709,6 +1712,7 @@ int proxy_hysteria2_client(SOCKET client_socket, const EndpointConfig* endpoint,
                 relay_error = 1;
                 break;
             }
+            clash_runtime_add_traffic((uint64_t)received, 0);
         }
 
         if (remote_ready || hy2_remote_has_pending(session.stream)) {
@@ -1719,6 +1723,7 @@ int proxy_hysteria2_client(SOCKET client_socket, const EndpointConfig* endpoint,
                     relay_error = 1;
                     break;
                 }
+                clash_runtime_add_traffic(0, readbytes);
             } else {
                 int io = quic_handle_io_failure(session.stream, ret);
                 if (io == 1) {

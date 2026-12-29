@@ -47,6 +47,7 @@ jobs:
             bin/pulse_clash.exe
             bin/vless_proxy.exe
             bin/*.dll
+            bin/assets/tun/*
 
   build-linux:
     runs-on: ubuntu-latest

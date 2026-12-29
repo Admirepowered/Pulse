@@ -465,6 +465,7 @@ static SOCKET connect_destination_socket(const Destination* destination) {
         if (socket_fd == INVALID_SOCKET) {
             return INVALID_SOCKET;
         }
+        clash_runtime_bind_outbound_socket(socket_fd, addr->sa_family);
         if (connect(socket_fd, addr, addr_len) == 0) {
             return socket_fd;
         }
@@ -477,6 +478,7 @@ static SOCKET connect_destination_socket(const Destination* destination) {
         if (socket_fd == INVALID_SOCKET) {
             continue;
         }
+        clash_runtime_bind_outbound_socket(socket_fd, item->ai_family);
 
         if (connect(socket_fd, item->ai_addr, (int)item->ai_addrlen) == 0) {
             break;

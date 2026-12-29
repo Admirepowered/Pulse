@@ -14,18 +14,14 @@ find_package(Threads REQUIRED)
 find_package(ZLIB QUIET)
 
 pkg_check_modules(PULSE_OPENSSL REQUIRED IMPORTED_TARGET openssl)
-pkg_check_modules(PULSE_NGHTTP3 REQUIRED IMPORTED_TARGET libnghttp3)
-pkg_check_modules(PULSE_ZLIB IMPORTED_TARGET zlib)
+pkg_check_modules(PULSE_NGHTTP3 QUIET IMPORTED_TARGET libnghttp3)
+pkg_check_modules(PULSE_ZLIB QUIET IMPORTED_TARGET zlib)
 
 set(CMAKE_REQUIRED_INCLUDES ${PULSE_OPENSSL_INCLUDE_DIRS})
 set(CMAKE_REQUIRED_DEFINITIONS ${PULSE_OPENSSL_CFLAGS_OTHER})
 check_include_file("openssl/quic.h" PULSE_OPENSSL_HAS_QUIC)
 unset(CMAKE_REQUIRED_INCLUDES)
 unset(CMAKE_REQUIRED_DEFINITIONS)
-
-if(NOT PULSE_OPENSSL_HAS_QUIC)
-    message(FATAL_ERROR "OpenSSL QUIC headers were not found; Hysteria2 build requires openssl/quic.h")
-endif()
 
 option(PULSE_BUILD_CUI "Build the CUI cross-platform desktop application" ON)
 option(PULSE_BUILD_TESTS "Build Pulse C Clash test suite" ON)
@@ -44,15 +40,20 @@ add_library(pulse_clash_core STATIC
     src/outbounds/protocol_helpers.c
     src/outbounds/anytls.c
     src/outbounds/shadowsocks.c
+    src/outbounds/shadowsocksr.c
     src/outbounds/socks_http.c
-    src/outbounds/stubs.c
     src/outbounds/trojan.c
+    src/outbounds/tuic.c
     src/outbounds/vmess.c
     src/outbounds/vless.c
     src/outbounds/hysteria2.c
     src/clash/hosts.c
     src/clash/rules.c
     src/clash/yaml_parser.c
+    src/clash/dns.c
+    src/clash/tun_stack.c
+    src/clash/tun_device_win.c
+    src/clash/tun_device_posix.c
     src/clash/engine.c
     src/clash/controller.c
     src/clash/profiles.c
@@ -63,8 +64,22 @@ target_include_directories(pulse_clash_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/src/core
 )
-target_compile_definitions(pulse_clash_core PUBLIC PULSE_HAVE_HYSTERIA2=1 NGHTTP3_STATICLIB)
-target_link_libraries(pulse_clash_core PUBLIC PkgConfig::PULSE_OPENSSL PkgConfig::PULSE_NGHTTP3)
+target_link_libraries(pulse_clash_core PUBLIC PkgConfig::PULSE_OPENSSL)
+
+if(PULSE_OPENSSL_HAS_QUIC AND PULSE_NGHTTP3_FOUND)
+    target_compile_definitions(pulse_clash_core PUBLIC PULSE_HAVE_HYSTERIA2=1 NGHTTP3_STATICLIB)
+    target_link_libraries(pulse_clash_core PUBLIC PkgConfig::PULSE_NGHTTP3)
+else()
+    message(STATUS "OpenSSL QUIC or libnghttp3 not found; building without Hysteria2/TUIC QUIC")
+endif()
+
+if(PULSE_ZLIB_FOUND)
+    target_compile_definitions(pulse_clash_core PUBLIC PULSE_HAVE_ZLIB=1)
+    target_link_libraries(pulse_clash_core PUBLIC PkgConfig::PULSE_ZLIB)
+elseif(ZLIB_FOUND)
+    target_compile_definitions(pulse_clash_core PUBLIC PULSE_HAVE_ZLIB=1)
+    target_link_libraries(pulse_clash_core PUBLIC ZLIB::ZLIB)
+endif()
 
 if(MSVC)
     target_compile_options(pulse_clash_core PRIVATE /W4)
@@ -73,7 +88,7 @@ else()
 endif()
 
 if(WIN32)
-    target_link_libraries(pulse_clash_core PUBLIC ws2_32 wininet advapi32)
+    target_link_libraries(pulse_clash_core PUBLIC ws2_32 wininet advapi32 iphlpapi shell32 psapi)
 else()
     target_link_libraries(pulse_clash_core PUBLIC Threads::Threads)
 endif()
@@ -96,13 +111,6 @@ if(PULSE_BUILD_CUI AND EXISTS "${PULSE_CUI_DIR}/CMakeLists.txt")
 
     add_executable(pulse_cui src/ui/pulse_cui.c)
     target_link_libraries(pulse_cui PRIVATE pulse_clash_core cui::cui)
-    if(PULSE_ZLIB_FOUND)
-        target_compile_definitions(pulse_cui PRIVATE PULSE_HAVE_ZLIB=1)
-        target_link_libraries(pulse_cui PRIVATE PkgConfig::PULSE_ZLIB)
-    elseif(ZLIB_FOUND)
-        target_compile_definitions(pulse_cui PRIVATE PULSE_HAVE_ZLIB=1)
-        target_link_libraries(pulse_cui PRIVATE ZLIB::ZLIB)
-    endif()
     set_target_properties(pulse_cui PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/bin")
     if(COMMAND cui_app_target)
         cui_app_target(pulse_cui)
@@ -117,7 +125,7 @@ if(PULSE_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_clash.c"
     add_test(NAME pulse_clash_unit_tests COMMAND pulse_tests)
 endif()
 
-# Copy MinGW runtime DLLs alongside built executables on Windows
+# Copy MinGW runtime DLLs & TUN driver archives alongside built executables on Windows
 if(WIN32)
     get_filename_component(PULSE_TOOLCHAIN_BIN_DIR "${CMAKE_C_COMPILER}" DIRECTORY)
     set(PULSE_RUNTIME_DLLS
@@ -139,4 +147,14 @@ if(WIN32)
             )
         endif()
     endforeach()
+
+    if(EXISTS "${CMAKE_SOURCE_DIR}/assets/tun")
+        add_custom_command(TARGET pulse_clash POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:pulse_clash>/assets/tun"
+            COMMAND ${CMAKE_COMMAND} -E copy_directory
+                "${CMAKE_SOURCE_DIR}/assets/tun"
+                "$<TARGET_FILE_DIR:pulse_clash>/assets/tun"
+            VERBATIM
+        )
+    endif()
 endif()

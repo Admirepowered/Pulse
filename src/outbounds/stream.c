@@ -358,6 +358,11 @@ static int connect_with_timeout(SOCKET fd, const struct sockaddr* addr, int addr
 }
 
 SOCKET connect_tcp_socket(const char* host, int port) {
+    SOCKET preconnected = clash_runtime_tls_take_dial_socket();
+    if (preconnected != INVALID_SOCKET) {
+        return preconnected;
+    }
+
     struct addrinfo hints;
     struct addrinfo* result = NULL;
     struct addrinfo* item = NULL;
@@ -386,6 +391,7 @@ SOCKET connect_tcp_socket(const char* host, int port) {
         if (socket_fd == INVALID_SOCKET) {
             continue;
         }
+        clash_runtime_bind_outbound_socket(socket_fd, item->ai_family);
 
         if (connect_with_timeout(socket_fd, item->ai_addr, (int)item->ai_addrlen, 8000) == 0) {
             break;

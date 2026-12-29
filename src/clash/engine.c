@@ -10,8 +10,10 @@
 
 #if PLATFORM_IS_WINDOWS
 #include <process.h>
+#include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <net/if.h>
 #include <sys/time.h>
 #include <unistd.h>
 #endif
@@ -71,9 +73,18 @@ void clash_sleep_ms(int ms) {
 #endif
 }
 
-/* --- Global active engine + thread-local connection for outbound hooks --- */
+/* --- Global active engine + thread-local state + outbound interface bypass --- */
 
 static ClashEngine* g_active_engine = NULL;
+static char g_outbound_iface_name[128] = {0};
+static uint32_t g_outbound_ipv4_be = 0;
+static uint32_t g_outbound_if_index = 0;
+
+typedef struct {
+    ClashConnection* conn;
+    SOCKET dial_socket;
+} ClashTlsSlot;
+
 #if PLATFORM_IS_WINDOWS
 static volatile LONG g_tls_init_state = 0;
 static DWORD g_tls_key = TLS_OUT_OF_INDEXES;
@@ -88,36 +99,106 @@ static void ensure_tls_key(void) {
     }
 }
 
-void clash_runtime_tls_set_conn(ClashConnection* conn) {
-    ensure_tls_key();
-    if (g_tls_key != TLS_OUT_OF_INDEXES) {
-        TlsSetValue(g_tls_key, conn);
-    }
-}
-
-ClashConnection* clash_runtime_tls_get_conn(void) {
+static ClashTlsSlot* get_tls_slot(bool create) {
     ensure_tls_key();
     if (g_tls_key == TLS_OUT_OF_INDEXES) return NULL;
-    return (ClashConnection*)TlsGetValue(g_tls_key);
+    ClashTlsSlot* slot = (ClashTlsSlot*)TlsGetValue(g_tls_key);
+    if (!slot && create) {
+        slot = (ClashTlsSlot*)calloc(1, sizeof(ClashTlsSlot));
+        if (slot) {
+            slot->dial_socket = INVALID_SOCKET;
+            TlsSetValue(g_tls_key, slot);
+        }
+    }
+    return slot;
 }
 #else
 static pthread_once_t g_tls_once = PTHREAD_ONCE_INIT;
 static pthread_key_t g_tls_key;
 
-static void init_tls_key_posix(void) {
-    pthread_key_create(&g_tls_key, NULL);
+static void free_tls_slot_posix(void* p) {
+    free(p);
 }
 
-void clash_runtime_tls_set_conn(ClashConnection* conn) {
+static void init_tls_key_posix(void) {
+    pthread_key_create(&g_tls_key, free_tls_slot_posix);
+}
+
+static ClashTlsSlot* get_tls_slot(bool create) {
     pthread_once(&g_tls_once, init_tls_key_posix);
-    pthread_setspecific(g_tls_key, conn);
+    ClashTlsSlot* slot = (ClashTlsSlot*)pthread_getspecific(g_tls_key);
+    if (!slot && create) {
+        slot = (ClashTlsSlot*)calloc(1, sizeof(ClashTlsSlot));
+        if (slot) {
+            slot->dial_socket = INVALID_SOCKET;
+            pthread_setspecific(g_tls_key, slot);
+        }
+    }
+    return slot;
+}
+#endif
+
+void clash_runtime_tls_set_conn(ClashConnection* conn) {
+    ClashTlsSlot* slot = get_tls_slot(conn != NULL);
+    if (slot) slot->conn = conn;
 }
 
 ClashConnection* clash_runtime_tls_get_conn(void) {
-    pthread_once(&g_tls_once, init_tls_key_posix);
-    return (ClashConnection*)pthread_getspecific(g_tls_key);
+    ClashTlsSlot* slot = get_tls_slot(false);
+    return slot ? slot->conn : NULL;
 }
+
+void clash_runtime_tls_set_dial_socket(SOCKET sock) {
+    ClashTlsSlot* slot = get_tls_slot(sock != INVALID_SOCKET);
+    if (slot) slot->dial_socket = sock;
+}
+
+SOCKET clash_runtime_tls_take_dial_socket(void) {
+    ClashTlsSlot* slot = get_tls_slot(false);
+    if (!slot || slot->dial_socket == INVALID_SOCKET) return INVALID_SOCKET;
+    SOCKET s = slot->dial_socket;
+    slot->dial_socket = INVALID_SOCKET;
+    return s;
+}
+
+void clash_runtime_set_outbound_interface(const char* iface_name, uint32_t ipv4_be, uint32_t if_index) {
+    snprintf(g_outbound_iface_name, sizeof(g_outbound_iface_name), "%s", iface_name ? iface_name : "");
+    g_outbound_ipv4_be = ipv4_be;
+    g_outbound_if_index = if_index;
+}
+
+void clash_runtime_bind_outbound_socket(SOCKET sock, int family) {
+    if (sock == INVALID_SOCKET) return;
+    if (g_outbound_if_index == 0 && g_outbound_iface_name[0] == '\0' && g_outbound_ipv4_be == 0) {
+        return;
+    }
+#if PLATFORM_IS_WINDOWS
+    if (family == AF_INET) {
+        if (g_outbound_if_index > 0) {
+            DWORD if_be = htonl((u_long)g_outbound_if_index);
+            setsockopt(sock, IPPROTO_IP, IP_UNICAST_IF, (const char*)&if_be, sizeof(if_be));
+        } else if (g_outbound_ipv4_be != 0) {
+            struct sockaddr_in sin;
+            memset(&sin, 0, sizeof(sin));
+            sin.sin_family = AF_INET;
+            sin.sin_addr.s_addr = g_outbound_ipv4_be;
+            sin.sin_port = 0;
+            bind(sock, (struct sockaddr*)&sin, (int)sizeof(sin));
+        }
+    }
+#elif defined(__APPLE__)
+    if (family == AF_INET && g_outbound_if_index > 0) {
+        unsigned int idx = g_outbound_if_index;
+        setsockopt(sock, IPPROTO_IP, IP_BOUND_IF, &idx, sizeof(idx));
+    }
+#elif defined(__linux__)
+    (void)family;
+    if (g_outbound_iface_name[0]) {
+        setsockopt(sock, SOL_SOCKET, SO_BINDTODEVICE, g_outbound_iface_name,
+                   (socklen_t)strlen(g_outbound_iface_name) + 1);
+    }
 #endif
+}
 
 void clash_runtime_set_active_engine(ClashEngine* engine) {
     g_active_engine = engine;
@@ -320,7 +401,7 @@ static int dispatch_endpoint(SOCKET client_socket, const EndpointConfig* ep, con
 
 /* --- Loopback socket pair helper (Windows + POSIX) for delay probing --- */
 
-static int create_loopback_pair(SOCKET pair[2]) {
+int clash_create_loopback_pair(SOCKET pair[2]) {
     pair[0] = INVALID_SOCKET;
     pair[1] = INVALID_SOCKET;
     SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -364,10 +445,163 @@ static int create_loopback_pair(SOCKET pair[2]) {
     return 0;
 }
 
+static int create_loopback_pair(SOCKET pair[2]) {
+    return clash_create_loopback_pair(pair);
+}
+
+/* --- Multi-hop Proxy Chaining (Relay groups & dialer-proxy) --- */
+
+typedef struct {
+    SOCKET tunnel_sock;
+    EndpointConfig hops[CLASH_MAX_CHAIN_DEPTH];
+    int hop_count;
+    ProxySession session;
+} ChainHopWorkerArgs;
+
+static int dispatch_endpoint_chain(SOCKET client_socket, const EndpointConfig* hops, int hop_count,
+                                   const ProxySession* session);
+
+#if PLATFORM_IS_WINDOWS
+static unsigned __stdcall chain_hop_worker(void* raw)
+#else
+static void* chain_hop_worker(void* raw)
+#endif
+{
+    ChainHopWorkerArgs* a = (ChainHopWorkerArgs*)raw;
+    dispatch_endpoint_chain(a->tunnel_sock, a->hops, a->hop_count, &a->session);
+    shutdown(a->tunnel_sock, SD_BOTH);
+    closesocket(a->tunnel_sock);
+    free(a);
+#if PLATFORM_IS_WINDOWS
+    return 0;
+#else
+    return NULL;
+#endif
+}
+
+static int dispatch_endpoint_chain(SOCKET client_socket, const EndpointConfig* hops, int hop_count,
+                                   const ProxySession* session) {
+    if (!hops || hop_count <= 0) return -1;
+    if (hop_count == 1) {
+        return dispatch_endpoint(client_socket, &hops[0], session);
+    }
+
+    /* Dial hops[0..hop_count-2] to connect to hops[hop_count-1].server:port, then hand tunnel socket to last hop */
+    const EndpointConfig* last_hop = &hops[hop_count - 1];
+    SOCKET pair[2];
+    if (clash_create_loopback_pair(pair) != 0) return -1;
+
+    ChainHopWorkerArgs* wa = (ChainHopWorkerArgs*)calloc(1, sizeof(ChainHopWorkerArgs));
+    if (!wa) {
+        closesocket(pair[0]);
+        closesocket(pair[1]);
+        return -1;
+    }
+    wa->tunnel_sock = pair[1];
+    wa->hop_count = hop_count - 1;
+    for (int i = 0; i < hop_count - 1; ++i) wa->hops[i] = hops[i];
+    wa->session.handshake_type = CLIENT_HANDSHAKE_HTTP_CONNECT;
+    wa->session.destination.type = DEST_ADDR_DOMAIN;
+    snprintf(wa->session.destination.host, sizeof(wa->session.destination.host), "%s", last_hop->server);
+    wa->session.destination.port = (uint16_t)last_hop->port;
+
+#if PLATFORM_IS_WINDOWS
+    HANDLE h = (HANDLE)_beginthreadex(NULL, 0, chain_hop_worker, wa, 0, NULL);
+    if (!h) { free(wa); closesocket(pair[0]); closesocket(pair[1]); return -1; }
+    CloseHandle(h);
+#else
+    pthread_t tid;
+    if (pthread_create(&tid, NULL, chain_hop_worker, wa) != 0) {
+        free(wa); closesocket(pair[0]); closesocket(pair[1]); return -1;
+    }
+    pthread_detach(tid);
+#endif
+
+    /* Wait for HTTP/1.1 200 Connection Established from the inner hop chain */
+    char hdr[512];
+    size_t got = 0;
+    bool established = false;
+    while (got + 1 < sizeof(hdr)) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(pair[0], &rfds);
+        struct timeval tv = {8, 0};
+        if (select((int)(pair[0] + 1), &rfds, NULL, NULL, &tv) <= 0) break;
+        int r = recv(pair[0], hdr + got, 1, 0);
+        if (r <= 0) break;
+        got += (size_t)r;
+        hdr[got] = '\0';
+        if (got >= 4 && strstr(hdr, "\r\n\r\n") != NULL) {
+            established = (strstr(hdr, " 200 ") != NULL);
+            break;
+        }
+    }
+    if (!established) {
+        shutdown(pair[0], SD_BOTH);
+        closesocket(pair[0]);
+        if (session->handshake_type == CLIENT_HANDSHAKE_SOCKS5) send_socks_reply(client_socket, 0x05);
+        else if (session->handshake_type == CLIENT_HANDSHAKE_HTTP_CONNECT) send_http_connect_reply(client_socket, 502);
+        else send_http_forward_error(client_socket, 502, "Bad Gateway");
+        return -1;
+    }
+
+    /* Hand the tunneled socket directly to connect_tcp_socket() for the final hop */
+    clash_runtime_tls_set_dial_socket(pair[0]);
+    int rc = dispatch_endpoint(client_socket, last_hop, session);
+    SOCKET leftover = clash_runtime_tls_take_dial_socket();
+    if (leftover != INVALID_SOCKET) {
+        closesocket(leftover);
+    }
+    return rc;
+}
+
+static int collect_hop_chain_locked(ClashConfig* cfg, const ClashMatchResult* match,
+                                    EndpointConfig out_hops[CLASH_MAX_CHAIN_DEPTH]) {
+    if (!cfg || !match) return 0;
+    int count = 0;
+    if (match->relay_count > 0) {
+        for (int i = 0; i < match->relay_count && count < CLASH_MAX_CHAIN_DEPTH; ++i) {
+            int idx = match->relay_indices[i];
+            if (idx >= 0 && idx < cfg->proxy_count) {
+                out_hops[count++] = cfg->proxies[idx];
+            }
+        }
+        return count;
+    }
+    if (match->proxy_index < 0 || match->proxy_index >= cfg->proxy_count) return 0;
+
+    /* Walk dialer-proxy links backwards up to CLASH_MAX_CHAIN_DEPTH */
+    int chain_idx[CLASH_MAX_CHAIN_DEPTH];
+    int depth = 0;
+    int cur = match->proxy_index;
+    while (cur >= 0 && cur < cfg->proxy_count && depth < CLASH_MAX_CHAIN_DEPTH) {
+        bool cycle = false;
+        for (int k = 0; k < depth; ++k) {
+            if (chain_idx[k] == cur) { cycle = true; break; }
+        }
+        if (cycle) break;
+        chain_idx[depth++] = cur;
+        const char* dp = cfg->proxies[cur].dialer_proxy;
+        if (!dp[0]) break;
+        int next_idx = clash_config_find_proxy(cfg, dp);
+        if (next_idx < 0) {
+            ClashMatchResult sub;
+            clash_config_resolve_policy(cfg, dp, &sub);
+            next_idx = sub.proxy_index;
+        }
+        cur = next_idx;
+    }
+    for (int i = depth - 1; i >= 0 && count < CLASH_MAX_CHAIN_DEPTH; --i) {
+        out_hops[count++] = cfg->proxies[chain_idx[i]];
+    }
+    return count;
+}
+
 /* --- Connection management --- */
 
 static ClashConnection* alloc_connection(ClashEngine* engine, SOCKET client_sock,
                                          const char* src_ip, uint16_t src_port,
+                                         const char* inbound_label, const char* proc_name,
                                          const ProxySession* session, const ClashMatchResult* match) {
     ClashConnection* slot = NULL;
     clash_mutex_lock(&engine->lock);
@@ -382,7 +616,9 @@ static ClashConnection* alloc_connection(ClashEngine* engine, SOCKET client_sock
             slot->start_time_ms = clash_now_ms();
             snprintf(slot->network, sizeof(slot->network), "tcp");
             snprintf(slot->inbound_type, sizeof(slot->inbound_type), "%s",
-                     session->handshake_type == CLIENT_HANDSHAKE_SOCKS5 ? "SOCKS5" : "HTTP");
+                     inbound_label && inbound_label[0] ? inbound_label :
+                     (session->handshake_type == CLIENT_HANDSHAKE_SOCKS5 ? "SOCKS5" : "HTTP"));
+            snprintf(slot->process_name, sizeof(slot->process_name), "%s", proc_name ? proc_name : "");
             snprintf(slot->src_ip, sizeof(slot->src_ip), "%s", src_ip ? src_ip : "127.0.0.1");
             slot->src_port = src_port;
             if (session->destination.type == DEST_ADDR_DOMAIN) {
@@ -406,6 +642,23 @@ static ClashConnection* alloc_connection(ClashEngine* engine, SOCKET client_sock
 static void release_connection(ClashEngine* engine, ClashConnection* conn) {
     if (!engine || !conn) return;
     clash_mutex_lock(&engine->lock);
+    ClashConnection closed_copy = *conn;
+    closed_copy.active = false;
+    closed_copy.closed_time_ms = clash_now_ms();
+    closed_copy.up_bps = 0;
+    closed_copy.down_bps = 0;
+    closed_copy.client_socket = INVALID_SOCKET;
+    closed_copy.remote_socket = INVALID_SOCKET;
+
+    int pos = (engine->closed_head + engine->closed_count) % CLASH_MAX_CLOSED_CONNECTIONS;
+    if (engine->closed_count == CLASH_MAX_CLOSED_CONNECTIONS) {
+        engine->closed_connections[engine->closed_head] = closed_copy;
+        engine->closed_head = (engine->closed_head + 1) % CLASH_MAX_CLOSED_CONNECTIONS;
+    } else {
+        engine->closed_connections[pos] = closed_copy;
+        engine->closed_count++;
+    }
+
     conn->active = false;
     conn->client_socket = INVALID_SOCKET;
     conn->remote_socket = INVALID_SOCKET;
@@ -459,18 +712,18 @@ static void* clash_client_worker(void* raw_args)
         inet_ntop(AF_INET6, session.destination.raw_addr, dst_ip, (socklen_t)sizeof(dst_ip));
     }
 
+    char proc_name[128] = {0};
+    clash_lookup_process_by_port(src_port, proc_name, sizeof(proc_name));
+
     ClashMatchResult match;
-    EndpointConfig ep_copy;
-    bool has_ep = false;
-    memset(&ep_copy, 0, sizeof(ep_copy));
+    EndpointConfig hops[CLASH_MAX_CHAIN_DEPTH];
+    int hop_count = 0;
 
     clash_mutex_lock(&engine->lock);
     clash_config_match(engine->config, dst_host, dst_ip, session.destination.port,
-                       src_ip, src_port, false, NULL, &match);
-    if (match.action == ROUTE_ACTION_PROXY && match.proxy_index >= 0 &&
-        engine->config && match.proxy_index < engine->config->proxy_count) {
-        ep_copy = engine->config->proxies[match.proxy_index];
-        has_ep = true;
+                       src_ip, src_port, false, proc_name[0] ? proc_name : NULL, &match);
+    if (match.action == ROUTE_ACTION_PROXY) {
+        hop_count = collect_hop_chain_locked(engine->config, &match, hops);
     }
     clash_mutex_unlock(&engine->lock);
 
@@ -479,9 +732,10 @@ static void* clash_client_worker(void* raw_args)
 
     if (match.rule_payload[0]) {
         clash_engine_log(engine, CLASH_LOG_INFO, "clash",
-                         "[TCP] %s:%u --> %s match %s(%s) using %s",
-                         src_ip, (unsigned)src_port, dst_text,
-                         match.rule_type, match.rule_payload, match.chain);
+                         "[TCP] %s:%u%s%s%s --> %s match %s(%s) using %s",
+                         src_ip, (unsigned)src_port,
+                         proc_name[0] ? " (" : "", proc_name[0] ? proc_name : "", proc_name[0] ? ")" : "",
+                         dst_text, match.rule_type, match.rule_payload, match.chain);
     } else {
         clash_engine_log(engine, CLASH_LOG_INFO, "clash",
                          "[TCP] %s:%u --> %s match %s using %s",
@@ -489,7 +743,7 @@ static void* clash_client_worker(void* raw_args)
                          match.rule_type, match.chain);
     }
 
-    ClashConnection* conn = alloc_connection(engine, client_socket, src_ip, src_port, &session, &match);
+    ClashConnection* conn = alloc_connection(engine, client_socket, src_ip, src_port, NULL, proc_name, &session, &match);
     clash_runtime_tls_set_conn(conn);
 
     int rc = -1;
@@ -500,8 +754,8 @@ static void* clash_client_worker(void* raw_args)
         rc = 0;
     } else if (match.action == ROUTE_ACTION_DIRECT) {
         rc = proxy_direct_client(client_socket, &session);
-    } else if (match.action == ROUTE_ACTION_PROXY && has_ep) {
-        rc = dispatch_endpoint(client_socket, &ep_copy, &session);
+    } else if (match.action == ROUTE_ACTION_PROXY && hop_count > 0) {
+        rc = dispatch_endpoint_chain(client_socket, hops, hop_count, &session);
     } else {
         if (session.handshake_type == CLIENT_HANDSHAKE_SOCKS5) send_socks_reply(client_socket, 0x05);
         else if (session.handshake_type == CLIENT_HANDSHAKE_HTTP_CONNECT) send_http_connect_reply(client_socket, 502);
@@ -521,6 +775,117 @@ static void* clash_client_worker(void* raw_args)
     return 0;
 #else
     return NULL;
+#endif
+}
+
+/* --- TUN TCP inbound worker --- */
+
+typedef struct {
+    ClashEngine* engine;
+    SOCKET app_sock;
+    char src_ip[64];
+    uint16_t src_port;
+    uint32_t dst_ipv4_be;
+    uint16_t dst_port;
+} TunTcpWorkerArgs;
+
+#if PLATFORM_IS_WINDOWS
+static unsigned __stdcall tun_tcp_worker(void* raw)
+#else
+static void* tun_tcp_worker(void* raw)
+#endif
+{
+    TunTcpWorkerArgs* a = (TunTcpWorkerArgs*)raw;
+    ClashEngine* engine = a->engine;
+    SOCKET app_sock = a->app_sock;
+    char src_ip[64];
+    snprintf(src_ip, sizeof(src_ip), "%s", a->src_ip);
+    uint16_t src_port = a->src_port;
+    uint32_t dst_ipv4_be = a->dst_ipv4_be;
+    uint16_t dst_port = a->dst_port;
+    free(a);
+
+    ProxySession session;
+    memset(&session, 0, sizeof(session));
+    session.handshake_type = CLIENT_HANDSHAKE_HTTP_FORWARD; /* raw stream: no CONNECT/SOCKS reply bytes */
+    session.initial_data_len = 0;
+    session.destination.port = dst_port;
+
+    char dst_host[256] = {0};
+    char dst_ip[64] = {0};
+    inet_ntop(AF_INET, &dst_ipv4_be, dst_ip, (socklen_t)sizeof(dst_ip));
+
+    if (clash_dns_lookup_fakeip(engine, dst_ipv4_be, dst_host, sizeof(dst_host)) && dst_host[0]) {
+        session.destination.type = DEST_ADDR_DOMAIN;
+        snprintf(session.destination.host, sizeof(session.destination.host), "%s", dst_host);
+    } else {
+        session.destination.type = DEST_ADDR_IPV4;
+        session.destination.raw_addr_len = 4;
+        memcpy(session.destination.raw_addr, &dst_ipv4_be, 4);
+    }
+
+    char proc_name[128] = {0};
+    clash_lookup_process_by_port(src_port, proc_name, sizeof(proc_name));
+
+    ClashMatchResult match;
+    EndpointConfig hops[CLASH_MAX_CHAIN_DEPTH];
+    int hop_count = 0;
+
+    clash_mutex_lock(&engine->lock);
+    clash_config_match(engine->config, dst_host, dst_ip, dst_port,
+                       src_ip, src_port, false, proc_name[0] ? proc_name : NULL, &match);
+    if (match.action == ROUTE_ACTION_PROXY) {
+        hop_count = collect_hop_chain_locked(engine->config, &match, hops);
+    }
+    clash_mutex_unlock(&engine->lock);
+
+    char dst_text[300];
+    format_destination(&session.destination, dst_text, sizeof(dst_text));
+    clash_engine_log(engine, CLASH_LOG_INFO, "tun",
+                     "[TUN-TCP] %s:%u --> %s match %s(%s) using %s",
+                     src_ip, (unsigned)src_port, dst_text,
+                     match.rule_type, match.rule_payload[0] ? match.rule_payload : "*", match.chain);
+
+    ClashConnection* conn = alloc_connection(engine, app_sock, src_ip, src_port, "TUN", proc_name, &session, &match);
+    clash_runtime_tls_set_conn(conn);
+
+    if (match.action == ROUTE_ACTION_DIRECT) {
+        proxy_direct_client(app_sock, &session);
+    } else if (match.action == ROUTE_ACTION_PROXY && hop_count > 0) {
+        dispatch_endpoint_chain(app_sock, hops, hop_count, &session);
+    }
+
+    clash_runtime_tls_set_conn(NULL);
+    release_connection(engine, conn);
+    shutdown(app_sock, SD_BOTH);
+    closesocket(app_sock);
+#if PLATFORM_IS_WINDOWS
+    return 0;
+#else
+    return NULL;
+#endif
+}
+
+void clash_engine_handle_tun_tcp(ClashEngine* engine, SOCKET app_sock,
+                                 const char* src_ip, uint16_t src_port,
+                                 uint32_t dst_ipv4_be, uint16_t dst_port) {
+    if (!engine || app_sock == INVALID_SOCKET) return;
+    TunTcpWorkerArgs* a = (TunTcpWorkerArgs*)calloc(1, sizeof(TunTcpWorkerArgs));
+    if (!a) { closesocket(app_sock); return; }
+    a->engine = engine;
+    a->app_sock = app_sock;
+    snprintf(a->src_ip, sizeof(a->src_ip), "%s", src_ip ? src_ip : "198.18.0.1");
+    a->src_port = src_port;
+    a->dst_ipv4_be = dst_ipv4_be;
+    a->dst_port = dst_port;
+#if PLATFORM_IS_WINDOWS
+    HANDLE h = (HANDLE)_beginthreadex(NULL, 0, tun_tcp_worker, a, 0, NULL);
+    if (h) CloseHandle(h);
+    else { free(a); closesocket(app_sock); }
+#else
+    pthread_t tid;
+    if (pthread_create(&tid, NULL, tun_tcp_worker, a) == 0) pthread_detach(tid);
+    else { free(a); closesocket(app_sock); }
 #endif
 }
 
@@ -618,6 +983,16 @@ static void* clash_ticker_thread(void* raw)
         engine->up_bps = up_delta;
         engine->down_bps = dn_delta;
 
+        /* Update per-connection instantaneous upload/download rates */
+        for (int i = 0; i < CLASH_MAX_CONNECTIONS; ++i) {
+            ClashConnection* c = &engine->connections[i];
+            if (!c->active) continue;
+            c->up_bps = c->upload_bytes >= c->last_up_bytes ? (c->upload_bytes - c->last_up_bytes) : 0;
+            c->down_bps = c->download_bytes >= c->last_down_bytes ? (c->download_bytes - c->last_down_bytes) : 0;
+            c->last_up_bytes = c->upload_bytes;
+            c->last_down_bytes = c->download_bytes;
+        }
+
         if (engine->history_count < CLASH_TRAFFIC_HISTORY_LEN) {
             engine->up_history[engine->history_count] = (float)up_delta / 1024.0f;
             engine->down_history[engine->history_count] = (float)dn_delta / 1024.0f;
@@ -678,7 +1053,10 @@ ClashEngine* clash_engine_create(void) {
     if (!engine) return NULL;
     clash_mutex_init(&engine->lock);
     clash_mutex_init(&engine->log_lock);
+    clash_mutex_init(&engine->dns_lock);
     engine->config = clash_config_create();
+    clash_tun_config_defaults(&engine->tun_config);
+    engine->controller_enabled = false; /* Embedded in-process core: no controller port needed by default! */
     for (int i = 0; i < 3; ++i) engine->listen_sockets[i] = INVALID_SOCKET;
     engine->controller_socket = INVALID_SOCKET;
     return engine;
@@ -689,9 +1067,17 @@ void clash_engine_destroy(ClashEngine* engine) {
     clash_engine_stop(engine);
     if (g_active_engine == engine) g_active_engine = NULL;
     clash_config_destroy(engine->config);
+    clash_mutex_destroy(&engine->dns_lock);
     clash_mutex_destroy(&engine->log_lock);
     clash_mutex_destroy(&engine->lock);
     free(engine);
+}
+
+void clash_engine_set_data_dir(ClashEngine* engine, const char* data_dir) {
+    if (!engine) return;
+    clash_mutex_lock(&engine->lock);
+    snprintf(engine->data_dir, sizeof(engine->data_dir), "%s", data_dir ? data_dir : "");
+    clash_mutex_unlock(&engine->lock);
 }
 
 void clash_engine_set_wake_callback(ClashEngine* engine, ClashEventCallback cb, void* user_data) {
@@ -888,9 +1274,34 @@ int clash_engine_start(ClashEngine* engine, char* err_buf, size_t err_size) {
     engine->ticker_running = (pthread_create(&engine->ticker_thread, NULL, clash_ticker_thread, engine) == 0);
 #endif
 
-    if (ctrl_addr[0]) {
+    bool want_ctrl = false;
+    ClashTunConfig tun_cfg;
+    clash_mutex_lock(&engine->lock);
+    want_ctrl = engine->controller_enabled;
+    tun_cfg = engine->tun_config;
+    clash_mutex_unlock(&engine->lock);
+
+    if (want_ctrl && ctrl_addr[0]) {
         if (clash_controller_start(engine, ctrl_addr, ctrl_secret) != 0) {
             clash_engine_log(engine, CLASH_LOG_WARNING, "clash", "External controller failed to bind %s", ctrl_addr);
+        }
+    }
+
+    if (tun_cfg.enable) {
+        char tun_err[256] = {0};
+        ClashTunRuntime* rt = clash_tun_runtime_start(engine, &tun_cfg, tun_err, sizeof(tun_err));
+        clash_mutex_lock(&engine->lock);
+        engine->tun_runtime = rt;
+        if (rt) {
+            snprintf(engine->tun_status, sizeof(engine->tun_status), "TUN (%s) 已启动: %s (%s)",
+                     tun_cfg.driver, tun_cfg.device, tun_cfg.inet4_address);
+        } else {
+            snprintf(engine->tun_status, sizeof(engine->tun_status), "TUN 启动失败: %s",
+                     tun_err[0] ? tun_err : "需要管理员权限");
+        }
+        clash_mutex_unlock(&engine->lock);
+        if (!rt) {
+            clash_engine_log(engine, CLASH_LOG_ERROR, "tun", "TUN start failed: %s", tun_err);
         }
     }
 
@@ -904,6 +1315,16 @@ int clash_engine_start(ClashEngine* engine, char* err_buf, size_t err_size) {
 void clash_engine_stop(ClashEngine* engine) {
     if (!engine) return;
     engine->stop_requested = true;
+
+    ClashTunRuntime* tun_rt = NULL;
+    clash_mutex_lock(&engine->lock);
+    tun_rt = engine->tun_runtime;
+    engine->tun_runtime = NULL;
+    engine->tun_status[0] = '\0';
+    clash_mutex_unlock(&engine->lock);
+    if (tun_rt) {
+        clash_tun_runtime_stop(tun_rt);
+    }
 
     clash_controller_stop(engine);
     clash_engine_close_all_connections(engine);
@@ -1021,6 +1442,108 @@ void clash_engine_set_mixed_port(ClashEngine* engine, int port) {
     if (!engine || port <= 0 || port > 65535) return;
     clash_mutex_lock(&engine->lock);
     if (engine->config) engine->config->mixed_port = port;
+    clash_mutex_unlock(&engine->lock);
+}
+
+void clash_engine_set_controller_enabled(ClashEngine* engine, bool enabled) {
+    if (!engine) return;
+    bool running = false;
+    char addr[128] = {0}, sec[128] = {0};
+    clash_mutex_lock(&engine->lock);
+    engine->controller_enabled = enabled;
+    running = engine->running;
+    clash_mutex_unlock(&engine->lock);
+    if (running) {
+        if (enabled && !clash_controller_is_running(engine)) {
+            clash_engine_get_controller(engine, addr, sizeof(addr), sec, sizeof(sec));
+            if (addr[0]) clash_controller_start(engine, addr, sec);
+        } else if (!enabled && clash_controller_is_running(engine)) {
+            clash_controller_stop(engine);
+        }
+    }
+}
+
+bool clash_engine_get_controller_enabled(ClashEngine* engine) {
+    if (!engine) return false;
+    clash_mutex_lock(&engine->lock);
+    bool e = engine->controller_enabled;
+    clash_mutex_unlock(&engine->lock);
+    return e;
+}
+
+int clash_engine_set_tun_config(ClashEngine* engine, const ClashTunConfig* cfg, char* err_buf, size_t err_size) {
+    if (!engine || !cfg) return -1;
+    ClashTunRuntime* old_rt = NULL;
+    bool running = false;
+
+    clash_mutex_lock(&engine->lock);
+    engine->tun_config = *cfg;
+    if (engine->config) engine->config->tun = *cfg;
+    old_rt = engine->tun_runtime;
+    engine->tun_runtime = NULL;
+    running = engine->running;
+    clash_mutex_unlock(&engine->lock);
+
+    if (old_rt) {
+        clash_tun_runtime_stop(old_rt);
+    }
+
+    if (!cfg->enable) {
+        clash_mutex_lock(&engine->lock);
+        engine->tun_status[0] = '\0';
+        clash_mutex_unlock(&engine->lock);
+        notify_ui(engine);
+        return 0;
+    }
+
+    if (!running) {
+        clash_mutex_lock(&engine->lock);
+        snprintf(engine->tun_status, sizeof(engine->tun_status), "已启用 (%s)，启动核心后生效", cfg->driver);
+        clash_mutex_unlock(&engine->lock);
+        notify_ui(engine);
+        return 0;
+    }
+
+    char err[256] = {0};
+    ClashTunRuntime* rt = clash_tun_runtime_start(engine, cfg, err, sizeof(err));
+    clash_mutex_lock(&engine->lock);
+    engine->tun_runtime = rt;
+    if (rt) {
+        snprintf(engine->tun_status, sizeof(engine->tun_status), "TUN (%s) 运行中: %s (%s)",
+                 cfg->driver, cfg->device, cfg->inet4_address);
+    } else {
+        snprintf(engine->tun_status, sizeof(engine->tun_status), "TUN 启动失败: %s", err);
+    }
+    clash_mutex_unlock(&engine->lock);
+    notify_ui(engine);
+    if (!rt) {
+        if (err_buf && err_size > 0) snprintf(err_buf, err_size, "%s", err);
+        return -1;
+    }
+    return 0;
+}
+
+void clash_engine_get_tun_config(ClashEngine* engine, ClashTunConfig* out) {
+    if (!engine || !out) return;
+    clash_mutex_lock(&engine->lock);
+    *out = engine->tun_config;
+    clash_mutex_unlock(&engine->lock);
+}
+
+bool clash_engine_is_tun_running(ClashEngine* engine) {
+    if (!engine) return false;
+    clash_mutex_lock(&engine->lock);
+    bool r = engine->tun_runtime && clash_tun_runtime_is_running(engine->tun_runtime);
+    clash_mutex_unlock(&engine->lock);
+    return r;
+}
+
+void clash_engine_get_tun_status(ClashEngine* engine, char* status_out, size_t status_sz) {
+    if (!status_out || status_sz == 0) return;
+    status_out[0] = '\0';
+    if (!engine) return;
+    clash_mutex_lock(&engine->lock);
+    snprintf(status_out, status_sz, "%s", engine->tun_status);
     clash_mutex_unlock(&engine->lock);
 }
 
@@ -1254,6 +1777,38 @@ typedef struct {
     int timeout_ms;
 } GroupTestArgs;
 
+typedef struct {
+    ClashEngine* engine;
+    char** names;
+    int count;
+    int next_idx;
+    ClashMutex idx_lock;
+    char test_url[256];
+    int timeout_ms;
+} GroupTestPool;
+
+#if PLATFORM_IS_WINDOWS
+static unsigned __stdcall group_test_worker(void* raw)
+#else
+static void* group_test_worker(void* raw)
+#endif
+{
+    GroupTestPool* pool = (GroupTestPool*)raw;
+    for (;;) {
+        int i = -1;
+        clash_mutex_lock(&pool->idx_lock);
+        if (pool->next_idx < pool->count) i = pool->next_idx++;
+        clash_mutex_unlock(&pool->idx_lock);
+        if (i < 0) break;
+        clash_engine_test_proxy_delay(pool->engine, pool->names[i], pool->test_url, pool->timeout_ms);
+    }
+#if PLATFORM_IS_WINDOWS
+    return 0;
+#else
+    return NULL;
+#endif
+}
+
 #if PLATFORM_IS_WINDOWS
 static unsigned __stdcall group_test_thread(void* raw)
 #else
@@ -1263,23 +1818,27 @@ static void* group_test_thread(void* raw)
     GroupTestArgs* a = (GroupTestArgs*)raw;
     ClashEngine* engine = a->engine;
 
-    char** names = NULL;
-    int count = 0;
+    GroupTestPool pool;
+    memset(&pool, 0, sizeof(pool));
+    pool.engine = engine;
+    snprintf(pool.test_url, sizeof(pool.test_url), "%s", a->test_url);
+    pool.timeout_ms = a->timeout_ms;
+    clash_mutex_init(&pool.idx_lock);
 
     clash_mutex_lock(&engine->lock);
     if (engine->config) {
         int gi = clash_config_find_group(engine->config, a->group_name);
         if (gi >= 0) {
             ClashProxyGroup* g = &engine->config->groups[gi];
-            names = (char**)calloc((size_t)g->member_count, sizeof(char*));
-            if (names) {
+            pool.names = (char**)calloc((size_t)g->member_count, sizeof(char*));
+            if (pool.names) {
                 for (int i = 0; i < g->member_count; ++i) {
                     if (clash_config_find_proxy(engine->config, g->members[i]) >= 0) {
                         size_t l = strlen(g->members[i]);
-                        names[count] = (char*)malloc(l + 1);
-                        if (names[count]) {
-                            memcpy(names[count], g->members[i], l + 1);
-                            count++;
+                        pool.names[pool.count] = (char*)malloc(l + 1);
+                        if (pool.names[pool.count]) {
+                            memcpy(pool.names[pool.count], g->members[i], l + 1);
+                            pool.count++;
                         }
                     }
                 }
@@ -1288,12 +1847,32 @@ static void* group_test_thread(void* raw)
     }
     clash_mutex_unlock(&engine->lock);
 
-    clash_engine_log(engine, CLASH_LOG_INFO, "clash", "Testing latency for %d nodes in [%s]...", count, a->group_name);
-    for (int i = 0; i < count; ++i) {
-        clash_engine_test_proxy_delay(engine, names[i], a->test_url, a->timeout_ms);
-        free(names[i]);
+    clash_engine_log(engine, CLASH_LOG_INFO, "clash", "Testing latency for %d nodes in [%s] (8 workers)...", pool.count, a->group_name);
+    int workers = pool.count < 8 ? pool.count : 8;
+    if (workers > 0) {
+        ClashThread threads[8];
+        int started = 0;
+        for (int w = 0; w < workers; ++w) {
+#if PLATFORM_IS_WINDOWS
+            HANDLE h = (HANDLE)_beginthreadex(NULL, 0, group_test_worker, &pool, 0, NULL);
+            if (h) threads[started++] = h;
+#else
+            if (pthread_create(&threads[started], NULL, group_test_worker, &pool) == 0) started++;
+#endif
+        }
+        for (int w = 0; w < started; ++w) {
+#if PLATFORM_IS_WINDOWS
+            WaitForSingleObject(threads[w], INFINITE);
+            CloseHandle(threads[w]);
+#else
+            pthread_join(threads[w], NULL);
+#endif
+        }
     }
-    free(names);
+
+    for (int i = 0; i < pool.count; ++i) free(pool.names[i]);
+    free(pool.names);
+    clash_mutex_destroy(&pool.idx_lock);
     clash_engine_log(engine, CLASH_LOG_INFO, "clash", "Latency test finished for [%s]", a->group_name);
     free(a);
 #if PLATFORM_IS_WINDOWS
@@ -1334,6 +1913,7 @@ void clash_engine_get_traffic(ClashEngine* engine, ClashTrafficStats* stats,
         stats->down_bps = engine->down_bps;
         stats->up_total = engine->up_total;
         stats->down_total = engine->down_total;
+        stats->memory_bytes = clash_get_process_memory_bytes();
     }
     if (up_history_kbps && down_history_kbps && max_points > 0) {
         int n = engine->history_count < max_points ? engine->history_count : max_points;
@@ -1360,6 +1940,28 @@ int clash_engine_get_connections(ClashEngine* engine, ClashConnection* out, int 
     }
     clash_mutex_unlock(&engine->lock);
     return n;
+}
+
+int clash_engine_get_closed_connections(ClashEngine* engine, ClashConnection* out, int max_count) {
+    if (!engine || !out || max_count <= 0) return 0;
+    clash_mutex_lock(&engine->lock);
+    int total = engine->closed_count;
+    int take = total < max_count ? total : max_count;
+    for (int i = 0; i < take; ++i) {
+        /* Return newest closed first */
+        int idx = (engine->closed_head + total - 1 - i) % CLASH_MAX_CLOSED_CONNECTIONS;
+        out[i] = engine->closed_connections[idx];
+    }
+    clash_mutex_unlock(&engine->lock);
+    return take;
+}
+
+void clash_engine_clear_closed_connections(ClashEngine* engine) {
+    if (!engine) return;
+    clash_mutex_lock(&engine->lock);
+    engine->closed_head = 0;
+    engine->closed_count = 0;
+    clash_mutex_unlock(&engine->lock);
 }
 
 int clash_engine_close_connection(ClashEngine* engine, uint64_t conn_id) {

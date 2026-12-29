@@ -84,6 +84,7 @@ int main(int argc, char** argv) {
     if (override_port > 0) clash_engine_set_mixed_port(engine, override_port);
     if (allow_lan_override) clash_engine_set_allow_lan(engine, true);
     if (ctrl_addr || ctrl_secret) {
+        clash_engine_set_controller_enabled(engine, true);
         clash_engine_set_controller(engine, ctrl_addr, ctrl_secret);
     }
 

@@ -71,15 +71,65 @@ void clash_store_discover_mmdb(ClashAppStore* store) {
     if (!store) return;
     if (file_exists_nonempty(store->mmdb_path)) return;
 
-    char cand[CONFIG_PATH_LEN];
-    snprintf(cand, sizeof(cand), "%s/Country.mmdb", store->data_dir);
-    if (file_exists_nonempty(cand)) { snprintf(store->mmdb_path, sizeof(store->mmdb_path), "%s", cand); return; }
+    char data_mmdb[CONFIG_PATH_LEN];
+    snprintf(data_mmdb, sizeof(data_mmdb), "%s/Country.mmdb", store->data_dir);
+    if (file_exists_nonempty(data_mmdb)) {
+        snprintf(store->mmdb_path, sizeof(store->mmdb_path), "%s", data_mmdb);
+        return;
+    }
 
-    if (file_exists_nonempty("Country.mmdb")) { snprintf(store->mmdb_path, sizeof(store->mmdb_path), "Country.mmdb"); return; }
+    /* Prioritize Country.mmdb in current dir / exe dir and copy into data dir if missing */
+    const char* local_cands[3] = { "Country.mmdb", "GeoIP.dat", NULL };
+    for (int i = 0; local_cands[i]; ++i) {
+        if (i == 0 && file_exists_nonempty(local_cands[i])) {
+            FILE* src = fopen(local_cands[i], "rb");
+            FILE* dst = src ? fopen(data_mmdb, "wb") : NULL;
+            if (src && dst) {
+                uint8_t buf[16384];
+                size_t rn;
+                while ((rn = fread(buf, 1, sizeof(buf), src)) > 0) fwrite(buf, 1, rn, dst);
+                fclose(dst);
+                fclose(src);
+                snprintf(store->mmdb_path, sizeof(store->mmdb_path), "%s", data_mmdb);
+                return;
+            }
+            if (src) fclose(src);
+            if (dst) fclose(dst);
+            snprintf(store->mmdb_path, sizeof(store->mmdb_path), "%s", local_cands[i]);
+            return;
+        }
+    }
 
 #if PLATFORM_IS_WINDOWS
+    char exe_dir[MAX_PATH] = {0};
+    DWORD n = GetModuleFileNameA(NULL, exe_dir, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        char* slash = strrchr(exe_dir, '\\');
+        if (slash) *slash = '\0';
+        char exe_mmdb[CONFIG_PATH_LEN];
+        snprintf(exe_mmdb, sizeof(exe_mmdb), "%s\\Country.mmdb", exe_dir);
+        if (file_exists_nonempty(exe_mmdb)) {
+            FILE* src = fopen(exe_mmdb, "rb");
+            FILE* dst = src ? fopen(data_mmdb, "wb") : NULL;
+            if (src && dst) {
+                uint8_t buf[16384];
+                size_t rn;
+                while ((rn = fread(buf, 1, sizeof(buf), src)) > 0) fwrite(buf, 1, rn, dst);
+                fclose(dst);
+                fclose(src);
+                snprintf(store->mmdb_path, sizeof(store->mmdb_path), "%s", data_mmdb);
+                return;
+            }
+            if (src) fclose(src);
+            if (dst) fclose(dst);
+            snprintf(store->mmdb_path, sizeof(store->mmdb_path), "%s", exe_mmdb);
+            return;
+        }
+    }
+
     const char* appdata = getenv("APPDATA");
     if (appdata && appdata[0]) {
+        char cand[CONFIG_PATH_LEN];
         snprintf(cand, sizeof(cand), "%s\\Pulse\\Country.mmdb", appdata);
         if (file_exists_nonempty(cand)) { snprintf(store->mmdb_path, sizeof(store->mmdb_path), "%s", cand); return; }
     }
@@ -101,13 +151,20 @@ void clash_store_init(ClashAppStore* store, const char* custom_data_dir) {
 
     store->mixed_port = 7890;
     store->allow_lan = false;
-    store->auto_start_core = false;
+    store->auto_start_core = true;
+    store->auto_start_os = false;
     store->system_proxy = false;
+    store->subscription_proxy = false;
     store->mode = CLASH_MODE_RULE;
     store->log_level = CLASH_LOG_INFO;
+    snprintf(store->delay_test_url, sizeof(store->delay_test_url), "http://cp.cloudflare.com/generate_204");
+    store->close_behavior = 0; /* Minimize to tray */
+    store->controller_enabled = false; /* Zero controller port needed by default! */
     snprintf(store->external_controller, sizeof(store->external_controller), "127.0.0.1:9090");
+    clash_tun_config_defaults(&store->tun);
     store->theme_mode = 0;
-    store->accent_index = 2; /* Teal */
+    store->accent_index = 2; /* Blue/Teal */
+    store->language = 0; /* zh-CN */
     clash_store_discover_mmdb(store);
 }
 
@@ -146,13 +203,32 @@ int clash_store_save(const ClashAppStore* store) {
     fprintf(f, "mixed_port=%d\n", store->mixed_port);
     fprintf(f, "allow_lan=%d\n", store->allow_lan ? 1 : 0);
     fprintf(f, "auto_start_core=%d\n", store->auto_start_core ? 1 : 0);
+    fprintf(f, "auto_start_os=%d\n", store->auto_start_os ? 1 : 0);
     fprintf(f, "system_proxy=%d\n", store->system_proxy ? 1 : 0);
+    fprintf(f, "subscription_proxy=%d\n", store->subscription_proxy ? 1 : 0);
     fprintf(f, "mode=%s\n", clash_mode_name(store->mode));
     fprintf(f, "log_level=%s\n", clash_log_level_name(store->log_level));
+    fprintf(f, "delay_test_url=%s\n", store->delay_test_url);
+    fprintf(f, "close_behavior=%d\n", store->close_behavior);
+    fprintf(f, "controller_enabled=%d\n", store->controller_enabled ? 1 : 0);
     fprintf(f, "external_controller=%s\n", store->external_controller);
     fprintf(f, "secret=%s\n", store->secret);
+    fprintf(f, "tun_enable=%d\n", store->tun.enable ? 1 : 0);
+    fprintf(f, "tun_driver=%s\n", store->tun.driver);
+    fprintf(f, "tun_device=%s\n", store->tun.device);
+    fprintf(f, "tun_mtu=%d\n", store->tun.mtu);
+    fprintf(f, "tun_inet4=%s\n", store->tun.inet4_address);
+    fprintf(f, "tun_auto_route=%d\n", store->tun.auto_route ? 1 : 0);
+    fprintf(f, "tun_auto_detect=%d\n", store->tun.auto_detect_interface ? 1 : 0);
+    fprintf(f, "tun_outbound_if=%s\n", store->tun.outbound_interface);
+    fprintf(f, "tun_dns_hijack=%s\n", store->tun.dns_hijack);
     fprintf(f, "theme_mode=%d\n", store->theme_mode);
     fprintf(f, "accent_index=%d\n", store->accent_index);
+    fprintf(f, "language=%d\n", store->language);
+    fprintf(f, "webdav_enabled=%d\n", store->webdav_enabled ? 1 : 0);
+    fprintf(f, "webdav_url=%s\n", store->webdav_url);
+    fprintf(f, "webdav_user=%s\n", store->webdav_user);
+    fprintf(f, "webdav_pass=%s\n", store->webdav_pass);
 
     for (int i = 0; i < store->profile_count; ++i) {
         const ClashProfileItem* p = &store->profiles[i];
@@ -211,13 +287,32 @@ int clash_store_load(ClashAppStore* store) {
             else if (strcmp(k, "mixed_port") == 0 && atoi(v) > 0) store->mixed_port = atoi(v);
             else if (strcmp(k, "allow_lan") == 0) store->allow_lan = atoi(v) != 0;
             else if (strcmp(k, "auto_start_core") == 0) store->auto_start_core = atoi(v) != 0;
+            else if (strcmp(k, "auto_start_os") == 0) store->auto_start_os = atoi(v) != 0;
             else if (strcmp(k, "system_proxy") == 0) store->system_proxy = atoi(v) != 0;
+            else if (strcmp(k, "subscription_proxy") == 0) store->subscription_proxy = atoi(v) != 0;
             else if (strcmp(k, "mode") == 0) store->mode = clash_mode_from_string(v);
             else if (strcmp(k, "log_level") == 0) store->log_level = clash_log_level_from_string(v);
+            else if (strcmp(k, "delay_test_url") == 0 && v[0]) snprintf(store->delay_test_url, sizeof(store->delay_test_url), "%s", v);
+            else if (strcmp(k, "close_behavior") == 0) store->close_behavior = atoi(v);
+            else if (strcmp(k, "controller_enabled") == 0) store->controller_enabled = atoi(v) != 0;
             else if (strcmp(k, "external_controller") == 0 && v[0]) snprintf(store->external_controller, sizeof(store->external_controller), "%s", v);
             else if (strcmp(k, "secret") == 0) snprintf(store->secret, sizeof(store->secret), "%s", v);
+            else if (strcmp(k, "tun_enable") == 0) store->tun.enable = atoi(v) != 0;
+            else if (strcmp(k, "tun_driver") == 0 && v[0]) snprintf(store->tun.driver, sizeof(store->tun.driver), "%s", v);
+            else if (strcmp(k, "tun_device") == 0 && v[0]) snprintf(store->tun.device, sizeof(store->tun.device), "%s", v);
+            else if (strcmp(k, "tun_mtu") == 0 && atoi(v) > 0) store->tun.mtu = atoi(v);
+            else if (strcmp(k, "tun_inet4") == 0 && v[0]) snprintf(store->tun.inet4_address, sizeof(store->tun.inet4_address), "%s", v);
+            else if (strcmp(k, "tun_auto_route") == 0) store->tun.auto_route = atoi(v) != 0;
+            else if (strcmp(k, "tun_auto_detect") == 0) store->tun.auto_detect_interface = atoi(v) != 0;
+            else if (strcmp(k, "tun_outbound_if") == 0) snprintf(store->tun.outbound_interface, sizeof(store->tun.outbound_interface), "%s", v);
+            else if (strcmp(k, "tun_dns_hijack") == 0 && v[0]) snprintf(store->tun.dns_hijack, sizeof(store->tun.dns_hijack), "%s", v);
             else if (strcmp(k, "theme_mode") == 0) store->theme_mode = atoi(v);
             else if (strcmp(k, "accent_index") == 0) store->accent_index = atoi(v);
+            else if (strcmp(k, "language") == 0) store->language = atoi(v);
+            else if (strcmp(k, "webdav_enabled") == 0) store->webdav_enabled = atoi(v) != 0;
+            else if (strcmp(k, "webdav_url") == 0) snprintf(store->webdav_url, sizeof(store->webdav_url), "%s", v);
+            else if (strcmp(k, "webdav_user") == 0) snprintf(store->webdav_user, sizeof(store->webdav_user), "%s", v);
+            else if (strcmp(k, "webdav_pass") == 0) snprintf(store->webdav_pass, sizeof(store->webdav_pass), "%s", v);
         } else if (cur) {
             if (strcmp(k, "id") == 0) snprintf(cur->id, sizeof(cur->id), "%s", v);
             else if (strcmp(k, "name") == 0) snprintf(cur->name, sizeof(cur->name), "%s", v);
@@ -694,4 +789,816 @@ const ClashProfileItem* clash_store_active_profile(const ClashAppStore* store) {
         }
     }
     return &store->profiles[0];
+}
+
+/* --- Profile YAML Read/Save/Import-Text/Rename/Edit-URL --- */
+
+static ClashProfileItem* find_profile_mut(ClashAppStore* store, const char* profile_id) {
+    if (!store || !profile_id) return NULL;
+    for (int i = 0; i < store->profile_count; ++i) {
+        if (strcmp(store->profiles[i].id, profile_id) == 0) return &store->profiles[i];
+    }
+    return NULL;
+}
+
+int clash_store_import_yaml_text(ClashAppStore* store, const char* display_name, const char* yaml_text,
+                                 char* err_buf, size_t err_size) {
+    if (!store || !yaml_text || !yaml_text[0]) {
+        if (err_buf) snprintf(err_buf, err_size, "YAML 内容为空");
+        return -1;
+    }
+    ClashConfig* test_cfg = clash_config_create();
+    if (!test_cfg) return -1;
+    if (clash_config_load_yaml_string(test_cfg, yaml_text, err_buf, err_size) != 0) {
+        clash_config_destroy(test_cfg);
+        return -1;
+    }
+    clash_config_destroy(test_cfg);
+
+    const char* name = (display_name && display_name[0]) ? display_name : "Custom Profile";
+    char safe[128];
+    sanitize_filename(name, safe, sizeof(safe));
+    char id[64];
+    snprintf(id, sizeof(id), "p%lld-%d", (long long)time(NULL), store->profile_count + 1);
+    char dst_path[CONFIG_PATH_LEN];
+    snprintf(dst_path, sizeof(dst_path), "%s/profiles/%s-%s.yaml", store->data_dir, id, safe);
+
+    FILE* f = fopen(dst_path, "wb");
+    if (!f) {
+        if (err_buf) snprintf(err_buf, err_size, "无法写入 %s", dst_path);
+        return -1;
+    }
+    fwrite(yaml_text, 1, strlen(yaml_text), f);
+    fclose(f);
+
+    ClashProfileItem* item = store_alloc_profile(store);
+    if (!item) return -1;
+    snprintf(item->id, sizeof(item->id), "%s", id);
+    snprintf(item->name, sizeof(item->name), "%s", name);
+    snprintf(item->file_path, sizeof(item->file_path), "%s", dst_path);
+    item->updated_at = (int64_t)time(NULL);
+    snprintf(store->active_profile_id, sizeof(store->active_profile_id), "%s", item->id);
+    clash_store_save(store);
+    return 0;
+}
+
+int clash_store_rename_profile(ClashAppStore* store, const char* profile_id, const char* new_name) {
+    ClashProfileItem* p = find_profile_mut(store, profile_id);
+    if (!p || !new_name || !new_name[0]) return -1;
+    snprintf(p->name, sizeof(p->name), "%s", new_name);
+    return clash_store_save(store);
+}
+
+int clash_store_update_profile_url(ClashAppStore* store, const char* profile_id, const char* new_url) {
+    ClashProfileItem* p = find_profile_mut(store, profile_id);
+    if (!p || !new_url) return -1;
+    snprintf(p->url, sizeof(p->url), "%s", new_url);
+    return clash_store_save(store);
+}
+
+char* clash_store_read_profile_yaml(const ClashAppStore* store, const char* profile_id, size_t* out_len) {
+    if (out_len) *out_len = 0;
+    if (!store || !profile_id) return NULL;
+    const ClashProfileItem* p = NULL;
+    for (int i = 0; i < store->profile_count; ++i) {
+        if (strcmp(store->profiles[i].id, profile_id) == 0) { p = &store->profiles[i]; break; }
+    }
+    if (!p) return NULL;
+    FILE* f = fopen(p->file_path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 0 || sz > 16 * 1024 * 1024) { fclose(f); return NULL; }
+    char* buf = (char*)malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return NULL; }
+    size_t rn = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    buf[rn] = '\0';
+    if (out_len) *out_len = rn;
+    return buf;
+}
+
+int clash_store_save_profile_yaml(const ClashAppStore* store, const char* profile_id, const char* yaml_text,
+                                  char* err_buf, size_t err_size) {
+    if (!store || !profile_id || !yaml_text) return -1;
+    const ClashProfileItem* p = NULL;
+    for (int i = 0; i < store->profile_count; ++i) {
+        if (strcmp(store->profiles[i].id, profile_id) == 0) { p = &store->profiles[i]; break; }
+    }
+    if (!p) return -1;
+    ClashConfig* test_cfg = clash_config_create();
+    if (!test_cfg) return -1;
+    if (clash_config_load_yaml_string(test_cfg, yaml_text, err_buf, err_size) != 0) {
+        clash_config_destroy(test_cfg);
+        return -1;
+    }
+    clash_config_destroy(test_cfg);
+    FILE* f = fopen(p->file_path, "wb");
+    if (!f) {
+        if (err_buf) snprintf(err_buf, err_size, "无法保存配置 YAML");
+        return -1;
+    }
+    fwrite(yaml_text, 1, strlen(yaml_text), f);
+    fclose(f);
+    return 0;
+}
+
+/* --- Per-Profile Custom Rules Persistence --- */
+
+static void custom_rules_file_path(const ClashAppStore* store, const char* profile_id, char* out, size_t out_sz) {
+    snprintf(out, out_sz, "%s/profiles/%s.rules.ini", store->data_dir, profile_id);
+}
+
+int clash_store_load_custom_rules(const ClashAppStore* store, const char* profile_id,
+                                  ClashCustomRule** out_rules, int* out_count) {
+    if (out_rules) *out_rules = NULL;
+    if (out_count) *out_count = 0;
+    if (!store || !profile_id || !profile_id[0]) return 0;
+
+    char path[CONFIG_PATH_LEN];
+    custom_rules_file_path(store, profile_id, path, sizeof(path));
+    FILE* f = fopen(path, "rb");
+    if (!f) return 0;
+
+    ClashCustomRule* arr = NULL;
+    int count = 0, cap = 0;
+    char line[1024];
+    while (fgets(line, sizeof(line), f)) {
+        size_t l = strlen(line);
+        while (l > 0 && (line[l - 1] == '\r' || line[l - 1] == '\n')) line[--l] = '\0';
+        if (l == 0 || line[0] == '#') continue;
+
+        /* Format: type|payload|proxy|no_resolve */
+        char* p1 = strchr(line, '|');
+        char* p2 = p1 ? strchr(p1 + 1, '|') : NULL;
+        char* p3 = p2 ? strchr(p2 + 1, '|') : NULL;
+        if (!p1 || !p2) continue;
+        *p1 = '\0'; *p2 = '\0';
+        if (p3) *p3 = '\0';
+
+        if (count >= cap) {
+            int next = cap == 0 ? 16 : cap * 2;
+            ClashCustomRule* grown = (ClashCustomRule*)realloc(arr, (size_t)next * sizeof(ClashCustomRule));
+            if (!grown) break;
+            arr = grown;
+            cap = next;
+        }
+        ClashCustomRule* r = &arr[count++];
+        memset(r, 0, sizeof(*r));
+        snprintf(r->type, sizeof(r->type), "%s", line);
+        snprintf(r->payload, sizeof(r->payload), "%s", p1 + 1);
+        snprintf(r->proxy, sizeof(r->proxy), "%s", p2 + 1);
+        r->no_resolve = p3 ? (atoi(p3 + 1) != 0) : false;
+    }
+    fclose(f);
+    if (out_rules) *out_rules = arr;
+    else free(arr);
+    if (out_count) *out_count = count;
+    return 0;
+}
+
+int clash_store_save_custom_rules(const ClashAppStore* store, const char* profile_id,
+                                  const ClashCustomRule* rules, int count) {
+    if (!store || !profile_id || !profile_id[0]) return -1;
+    char path[CONFIG_PATH_LEN];
+    custom_rules_file_path(store, profile_id, path, sizeof(path));
+    FILE* f = fopen(path, "wb");
+    if (!f) return -1;
+    for (int i = 0; i < count; ++i) {
+        fprintf(f, "%s|%s|%s|%d\n",
+                rules[i].type, rules[i].payload, rules[i].proxy, rules[i].no_resolve ? 1 : 0);
+    }
+    fclose(f);
+    return 0;
+}
+
+/* --- Per-Profile Custom Nodes, Relay Chains & Group Member Overrides --- */
+
+static void custom_nodes_file_path(const ClashAppStore* store, const char* profile_id, char* out, size_t out_sz) {
+    snprintf(out, out_sz, "%s/profiles/%s.nodes.ini", store->data_dir, profile_id);
+}
+
+void clash_custom_nodes_free(ClashProfileCustomNodes* cn) {
+    if (!cn) return;
+    free(cn->nodes);
+    free(cn->relays);
+    free(cn->group_adds);
+    memset(cn, 0, sizeof(*cn));
+}
+
+static EndpointConfig* cn_push_node(ClashProfileCustomNodes* cn) {
+    if (cn->node_count >= cn->node_cap) {
+        int next = cn->node_cap == 0 ? 8 : cn->node_cap * 2;
+        EndpointConfig* g = (EndpointConfig*)realloc(cn->nodes, (size_t)next * sizeof(EndpointConfig));
+        if (!g) return NULL;
+        cn->nodes = g;
+        cn->node_cap = next;
+    }
+    EndpointConfig* ep = &cn->nodes[cn->node_count++];
+    memset(ep, 0, sizeof(*ep));
+    ep->enabled = true;
+    ep->udp = true;
+    return ep;
+}
+
+static ClashRelayChain* cn_push_relay(ClashProfileCustomNodes* cn) {
+    if (cn->relay_count >= cn->relay_cap) {
+        int next = cn->relay_cap == 0 ? 8 : cn->relay_cap * 2;
+        ClashRelayChain* g = (ClashRelayChain*)realloc(cn->relays, (size_t)next * sizeof(ClashRelayChain));
+        if (!g) return NULL;
+        cn->relays = g;
+        cn->relay_cap = next;
+    }
+    ClashRelayChain* rc = &cn->relays[cn->relay_count++];
+    memset(rc, 0, sizeof(*rc));
+    return rc;
+}
+
+static ClashGroupMemberAdd* cn_push_group_add(ClashProfileCustomNodes* cn) {
+    if (cn->group_add_count >= cn->group_add_cap) {
+        int next = cn->group_add_cap == 0 ? 16 : cn->group_add_cap * 2;
+        ClashGroupMemberAdd* g = (ClashGroupMemberAdd*)realloc(cn->group_adds, (size_t)next * sizeof(ClashGroupMemberAdd));
+        if (!g) return NULL;
+        cn->group_adds = g;
+        cn->group_add_cap = next;
+    }
+    ClashGroupMemberAdd* ga = &cn->group_adds[cn->group_add_count++];
+    memset(ga, 0, sizeof(*ga));
+    return ga;
+}
+
+int clash_store_load_custom_nodes(const ClashAppStore* store, const char* profile_id, ClashProfileCustomNodes* out) {
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+    if (!store || !profile_id || !profile_id[0]) return 0;
+
+    char path[CONFIG_PATH_LEN];
+    custom_nodes_file_path(store, profile_id, path, sizeof(path));
+    FILE* f = fopen(path, "rb");
+    if (!f) return 0;
+
+    int sec = 0; /* 1=node, 2=relay, 3=group_add */
+    EndpointConfig* ep = NULL;
+    ClashRelayChain* rl = NULL;
+    ClashGroupMemberAdd* ga = NULL;
+    char line[1024];
+
+    while (fgets(line, sizeof(line), f)) {
+        size_t l = strlen(line);
+        while (l > 0 && (line[l - 1] == '\r' || line[l - 1] == '\n')) line[--l] = '\0';
+        if (l == 0 || line[0] == '#') continue;
+        if (strcmp(line, "[node]") == 0) { sec = 1; ep = cn_push_node(out); continue; }
+        if (strcmp(line, "[relay]") == 0) { sec = 2; rl = cn_push_relay(out); continue; }
+        if (strcmp(line, "[group_add]") == 0) { sec = 3; ga = cn_push_group_add(out); continue; }
+
+        char* eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        const char* k = line;
+        const char* v = eq + 1;
+
+        if (sec == 1 && ep) {
+            if (strcmp(k, "name") == 0) { snprintf(ep->name, sizeof(ep->name), "%s", v); snprintf(ep->key, sizeof(ep->key), "%s", v); }
+            else if (strcmp(k, "type") == 0) ep->type = (EndpointType)atoi(v);
+            else if (strcmp(k, "server") == 0) snprintf(ep->server, sizeof(ep->server), "%s", v);
+            else if (strcmp(k, "port") == 0) ep->port = atoi(v);
+            else if (strcmp(k, "udp") == 0) ep->udp = atoi(v) != 0;
+            else if (strcmp(k, "skip_verify") == 0) ep->skip_cert_verify = atoi(v) != 0;
+            else if (strcmp(k, "dialer_proxy") == 0) snprintf(ep->dialer_proxy, sizeof(ep->dialer_proxy), "%s", v);
+            else if (strcmp(k, "password") == 0) {
+                snprintf(ep->shadowsocks.password, sizeof(ep->shadowsocks.password), "%s", v);
+                snprintf(ep->trojan.password, sizeof(ep->trojan.password), "%s", v);
+                snprintf(ep->hysteria2.password, sizeof(ep->hysteria2.password), "%s", v);
+                snprintf(ep->anytls.password, sizeof(ep->anytls.password), "%s", v);
+                snprintf(ep->socks5.password, sizeof(ep->socks5.password), "%s", v);
+                snprintf(ep->http.password, sizeof(ep->http.password), "%s", v);
+                snprintf(ep->shadowsocksr.password, sizeof(ep->shadowsocksr.password), "%s", v);
+                snprintf(ep->tuic.password, sizeof(ep->tuic.password), "%s", v);
+            } else if (strcmp(k, "username") == 0) {
+                snprintf(ep->socks5.username, sizeof(ep->socks5.username), "%s", v);
+                snprintf(ep->http.username, sizeof(ep->http.username), "%s", v);
+            } else if (strcmp(k, "uuid") == 0) {
+                snprintf(ep->vmess.uuid, sizeof(ep->vmess.uuid), "%s", v);
+                snprintf(ep->vless.uuid, sizeof(ep->vless.uuid), "%s", v);
+                snprintf(ep->tuic.uuid, sizeof(ep->tuic.uuid), "%s", v);
+            } else if (strcmp(k, "cipher") == 0) {
+                snprintf(ep->shadowsocks.method, sizeof(ep->shadowsocks.method), "%s", v);
+                snprintf(ep->vmess.security, sizeof(ep->vmess.security), "%s", v);
+                snprintf(ep->shadowsocksr.method, sizeof(ep->shadowsocksr.method), "%s", v);
+            } else if (strcmp(k, "alter_id") == 0) {
+                ep->vmess.alter_id = atoi(v);
+            } else if (strcmp(k, "tls") == 0) {
+                bool t = atoi(v) != 0;
+                ep->vmess.tls = t; ep->vless.tls = t; ep->trojan.tls = t;
+                ep->anytls.tls = t; ep->socks5.tls = t; ep->http.tls = t;
+            } else if (strcmp(k, "sni") == 0) {
+                snprintf(ep->vmess.servername, sizeof(ep->vmess.servername), "%s", v);
+                snprintf(ep->vless.servername, sizeof(ep->vless.servername), "%s", v);
+                snprintf(ep->trojan.servername, sizeof(ep->trojan.servername), "%s", v);
+                snprintf(ep->hysteria2.sni, sizeof(ep->hysteria2.sni), "%s", v);
+                snprintf(ep->anytls.servername, sizeof(ep->anytls.servername), "%s", v);
+                snprintf(ep->tuic.sni, sizeof(ep->tuic.sni), "%s", v);
+            } else if (strcmp(k, "network") == 0) {
+                snprintf(ep->vmess.network, sizeof(ep->vmess.network), "%s", v);
+                snprintf(ep->vless.network, sizeof(ep->vless.network), "%s", v);
+                snprintf(ep->trojan.network, sizeof(ep->trojan.network), "%s", v);
+            } else if (strcmp(k, "ws_path") == 0) {
+                snprintf(ep->vmess.ws.path, sizeof(ep->vmess.ws.path), "%s", v);
+                snprintf(ep->vless.ws.path, sizeof(ep->vless.ws.path), "%s", v);
+                snprintf(ep->trojan.ws.path, sizeof(ep->trojan.ws.path), "%s", v);
+            } else if (strcmp(k, "ws_host") == 0) {
+                snprintf(ep->vmess.ws.host, sizeof(ep->vmess.ws.host), "%s", v);
+                snprintf(ep->vless.ws.host, sizeof(ep->vless.ws.host), "%s", v);
+                snprintf(ep->trojan.ws.host, sizeof(ep->trojan.ws.host), "%s", v);
+            }
+        } else if (sec == 2 && rl) {
+            if (strcmp(k, "name") == 0) snprintf(rl->name, sizeof(rl->name), "%s", v);
+            else if (strcmp(k, "node1") == 0) snprintf(rl->node1, sizeof(rl->node1), "%s", v);
+            else if (strcmp(k, "node2") == 0) snprintf(rl->node2, sizeof(rl->node2), "%s", v);
+            else if (strcmp(k, "target_groups") == 0) snprintf(rl->target_groups, sizeof(rl->target_groups), "%s", v);
+        } else if (sec == 3 && ga) {
+            if (strcmp(k, "group") == 0) snprintf(ga->group_name, sizeof(ga->group_name), "%s", v);
+            else if (strcmp(k, "member") == 0) snprintf(ga->member_name, sizeof(ga->member_name), "%s", v);
+        }
+    }
+    fclose(f);
+    return 0;
+}
+
+static const char* ep_get_password(const EndpointConfig* ep) {
+    switch (ep->type) {
+        case ENDPOINT_TYPE_SHADOWSOCKS: return ep->shadowsocks.password;
+        case ENDPOINT_TYPE_SHADOWSOCKSR: return ep->shadowsocksr.password;
+        case ENDPOINT_TYPE_TROJAN: return ep->trojan.password;
+        case ENDPOINT_TYPE_HYSTERIA2: return ep->hysteria2.password;
+        case ENDPOINT_TYPE_ANYTLS: return ep->anytls.password;
+        case ENDPOINT_TYPE_SOCKS5: return ep->socks5.password;
+        case ENDPOINT_TYPE_HTTP: return ep->http.password;
+        case ENDPOINT_TYPE_TUIC: return ep->tuic.password;
+        default: return "";
+    }
+}
+
+static const char* ep_get_sni(const EndpointConfig* ep) {
+    switch (ep->type) {
+        case ENDPOINT_TYPE_VMESS: return ep->vmess.servername;
+        case ENDPOINT_TYPE_VLESS: return ep->vless.servername;
+        case ENDPOINT_TYPE_TROJAN: return ep->trojan.servername;
+        case ENDPOINT_TYPE_HYSTERIA2: return ep->hysteria2.sni;
+        case ENDPOINT_TYPE_ANYTLS: return ep->anytls.servername;
+        case ENDPOINT_TYPE_TUIC: return ep->tuic.sni;
+        default: return "";
+    }
+}
+
+static bool ep_get_tls(const EndpointConfig* ep) {
+    switch (ep->type) {
+        case ENDPOINT_TYPE_VMESS: return ep->vmess.tls;
+        case ENDPOINT_TYPE_VLESS: return ep->vless.tls;
+        case ENDPOINT_TYPE_TROJAN: return ep->trojan.tls;
+        case ENDPOINT_TYPE_ANYTLS: return ep->anytls.tls;
+        case ENDPOINT_TYPE_SOCKS5: return ep->socks5.tls;
+        case ENDPOINT_TYPE_HTTP: return ep->http.tls;
+        default: return false;
+    }
+}
+
+int clash_store_save_custom_nodes(const ClashAppStore* store, const char* profile_id, const ClashProfileCustomNodes* cn) {
+    if (!store || !profile_id || !profile_id[0] || !cn) return -1;
+    char path[CONFIG_PATH_LEN];
+    custom_nodes_file_path(store, profile_id, path, sizeof(path));
+    FILE* f = fopen(path, "wb");
+    if (!f) return -1;
+
+    for (int i = 0; i < cn->node_count; ++i) {
+        const EndpointConfig* ep = &cn->nodes[i];
+        fprintf(f, "[node]\n");
+        fprintf(f, "name=%s\ntype=%d\nserver=%s\nport=%d\nudp=%d\nskip_verify=%d\ndialer_proxy=%s\n",
+                ep->name, (int)ep->type, ep->server, ep->port, ep->udp ? 1 : 0,
+                ep->skip_cert_verify ? 1 : 0, ep->dialer_proxy);
+        fprintf(f, "password=%s\nusername=%s\nuuid=%s\ncipher=%s\nalter_id=%d\ntls=%d\nsni=%s\n",
+                ep_get_password(ep),
+                ep->type == ENDPOINT_TYPE_HTTP ? ep->http.username : ep->socks5.username,
+                ep->type == ENDPOINT_TYPE_VLESS ? ep->vless.uuid : (ep->type == ENDPOINT_TYPE_TUIC ? ep->tuic.uuid : ep->vmess.uuid),
+                ep->type == ENDPOINT_TYPE_VMESS ? ep->vmess.security : (ep->type == ENDPOINT_TYPE_SHADOWSOCKSR ? ep->shadowsocksr.method : ep->shadowsocks.method),
+                ep->vmess.alter_id, ep_get_tls(ep) ? 1 : 0, ep_get_sni(ep));
+        const char* net = ep->type == ENDPOINT_TYPE_VLESS ? ep->vless.network : (ep->type == ENDPOINT_TYPE_TROJAN ? ep->trojan.network : ep->vmess.network);
+        const char* wp  = ep->type == ENDPOINT_TYPE_VLESS ? ep->vless.ws.path : (ep->type == ENDPOINT_TYPE_TROJAN ? ep->trojan.ws.path : ep->vmess.ws.path);
+        const char* wh  = ep->type == ENDPOINT_TYPE_VLESS ? ep->vless.ws.host : (ep->type == ENDPOINT_TYPE_TROJAN ? ep->trojan.ws.host : ep->vmess.ws.host);
+        fprintf(f, "network=%s\nws_path=%s\nws_host=%s\n\n", net, wp, wh);
+    }
+    for (int i = 0; i < cn->relay_count; ++i) {
+        fprintf(f, "[relay]\nname=%s\nnode1=%s\nnode2=%s\ntarget_groups=%s\n\n",
+                cn->relays[i].name, cn->relays[i].node1, cn->relays[i].node2, cn->relays[i].target_groups);
+    }
+    for (int i = 0; i < cn->group_add_count; ++i) {
+        fprintf(f, "[group_add]\ngroup=%s\nmember=%s\n\n",
+                cn->group_adds[i].group_name, cn->group_adds[i].member_name);
+    }
+    fclose(f);
+    return 0;
+}
+
+static void append_pipe_groups_as_adds(ClashProfileCustomNodes* cn, const char* member_name, const char* groups_pipe) {
+    if (!cn || !member_name || !member_name[0] || !groups_pipe || !groups_pipe[0]) return;
+    char copy[512];
+    snprintf(copy, sizeof(copy), "%s", groups_pipe);
+    char* p = copy;
+    while (*p) {
+        char* sep = strchr(p, '|');
+        if (sep) *sep = '\0';
+        if (*p) {
+            bool dup = false;
+            for (int i = 0; i < cn->group_add_count; ++i) {
+                if (strcmp(cn->group_adds[i].group_name, p) == 0 &&
+                    strcmp(cn->group_adds[i].member_name, member_name) == 0) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                ClashGroupMemberAdd* ga = cn_push_group_add(cn);
+                if (ga) {
+                    snprintf(ga->group_name, sizeof(ga->group_name), "%s", p);
+                    snprintf(ga->member_name, sizeof(ga->member_name), "%s", member_name);
+                }
+            }
+        }
+        if (!sep) break;
+        p = sep + 1;
+    }
+}
+
+int clash_store_add_custom_node(const ClashAppStore* store, const char* profile_id,
+                                const EndpointConfig* ep, const char* target_groups_pipe) {
+    if (!store || !profile_id || !ep || !ep->name[0]) return -1;
+    ClashProfileCustomNodes cn;
+    clash_store_load_custom_nodes(store, profile_id, &cn);
+    int existing = -1;
+    for (int i = 0; i < cn.node_count; ++i) {
+        if (strcmp(cn.nodes[i].name, ep->name) == 0) { existing = i; break; }
+    }
+    if (existing >= 0) {
+        cn.nodes[existing] = *ep;
+    } else {
+        EndpointConfig* slot = cn_push_node(&cn);
+        if (slot) *slot = *ep;
+    }
+    append_pipe_groups_as_adds(&cn, ep->name, target_groups_pipe);
+    int rc = clash_store_save_custom_nodes(store, profile_id, &cn);
+    clash_custom_nodes_free(&cn);
+    return rc;
+}
+
+int clash_store_remove_custom_node(const ClashAppStore* store, const char* profile_id, const char* node_name) {
+    if (!store || !profile_id || !node_name) return -1;
+    ClashProfileCustomNodes cn;
+    clash_store_load_custom_nodes(store, profile_id, &cn);
+    for (int i = 0; i < cn.node_count; ++i) {
+        if (strcmp(cn.nodes[i].name, node_name) == 0) {
+            if (i + 1 < cn.node_count) memmove(&cn.nodes[i], &cn.nodes[i + 1], (size_t)(cn.node_count - i - 1) * sizeof(EndpointConfig));
+            cn.node_count--;
+            break;
+        }
+    }
+    for (int i = 0; i < cn.group_add_count; ) {
+        if (strcmp(cn.group_adds[i].member_name, node_name) == 0) {
+            if (i + 1 < cn.group_add_count) memmove(&cn.group_adds[i], &cn.group_adds[i + 1], (size_t)(cn.group_add_count - i - 1) * sizeof(ClashGroupMemberAdd));
+            cn.group_add_count--;
+        } else ++i;
+    }
+    int rc = clash_store_save_custom_nodes(store, profile_id, &cn);
+    clash_custom_nodes_free(&cn);
+    return rc;
+}
+
+int clash_store_add_relay_chain(const ClashAppStore* store, const char* profile_id, const ClashRelayChain* relay) {
+    if (!store || !profile_id || !relay || !relay->name[0] || !relay->node1[0] || !relay->node2[0]) return -1;
+    ClashProfileCustomNodes cn;
+    clash_store_load_custom_nodes(store, profile_id, &cn);
+    int existing = -1;
+    for (int i = 0; i < cn.relay_count; ++i) {
+        if (strcmp(cn.relays[i].name, relay->name) == 0) { existing = i; break; }
+    }
+    if (existing >= 0) {
+        cn.relays[existing] = *relay;
+    } else {
+        ClashRelayChain* slot = cn_push_relay(&cn);
+        if (slot) *slot = *relay;
+    }
+    append_pipe_groups_as_adds(&cn, relay->name, relay->target_groups);
+    int rc = clash_store_save_custom_nodes(store, profile_id, &cn);
+    clash_custom_nodes_free(&cn);
+    return rc;
+}
+
+int clash_store_remove_relay_chain(const ClashAppStore* store, const char* profile_id, const char* relay_name) {
+    if (!store || !profile_id || !relay_name) return -1;
+    ClashProfileCustomNodes cn;
+    clash_store_load_custom_nodes(store, profile_id, &cn);
+    for (int i = 0; i < cn.relay_count; ++i) {
+        if (strcmp(cn.relays[i].name, relay_name) == 0) {
+            if (i + 1 < cn.relay_count) memmove(&cn.relays[i], &cn.relays[i + 1], (size_t)(cn.relay_count - i - 1) * sizeof(ClashRelayChain));
+            cn.relay_count--;
+            break;
+        }
+    }
+    for (int i = 0; i < cn.group_add_count; ) {
+        if (strcmp(cn.group_adds[i].member_name, relay_name) == 0) {
+            if (i + 1 < cn.group_add_count) memmove(&cn.group_adds[i], &cn.group_adds[i + 1], (size_t)(cn.group_add_count - i - 1) * sizeof(ClashGroupMemberAdd));
+            cn.group_add_count--;
+        } else ++i;
+    }
+    int rc = clash_store_save_custom_nodes(store, profile_id, &cn);
+    clash_custom_nodes_free(&cn);
+    return rc;
+}
+
+int clash_store_add_group_member(const ClashAppStore* store, const char* profile_id,
+                                 const char* group_name, const char* member_name) {
+    if (!store || !profile_id || !group_name || !member_name) return -1;
+    ClashProfileCustomNodes cn;
+    clash_store_load_custom_nodes(store, profile_id, &cn);
+    append_pipe_groups_as_adds(&cn, member_name, group_name);
+    int rc = clash_store_save_custom_nodes(store, profile_id, &cn);
+    clash_custom_nodes_free(&cn);
+    return rc;
+}
+
+int clash_store_remove_group_member(const ClashAppStore* store, const char* profile_id,
+                                    const char* group_name, const char* member_name) {
+    if (!store || !profile_id || !group_name || !member_name) return -1;
+    ClashProfileCustomNodes cn;
+    clash_store_load_custom_nodes(store, profile_id, &cn);
+    for (int i = 0; i < cn.group_add_count; ) {
+        if (strcmp(cn.group_adds[i].group_name, group_name) == 0 &&
+            strcmp(cn.group_adds[i].member_name, member_name) == 0) {
+            if (i + 1 < cn.group_add_count) memmove(&cn.group_adds[i], &cn.group_adds[i + 1], (size_t)(cn.group_add_count - i - 1) * sizeof(ClashGroupMemberAdd));
+            cn.group_add_count--;
+        } else ++i;
+    }
+    int rc = clash_store_save_custom_nodes(store, profile_id, &cn);
+    clash_custom_nodes_free(&cn);
+    return rc;
+}
+
+void clash_store_apply_profile_customizations(const ClashAppStore* store, const char* profile_id, ClashConfig* cfg) {
+    if (!store || !profile_id || !profile_id[0] || !cfg) return;
+
+    /* 1. Merge custom nodes, relay chains & target group memberships */
+    ClashProfileCustomNodes cn;
+    if (clash_store_load_custom_nodes(store, profile_id, &cn) == 0) {
+        int global_gi = clash_config_find_group(cfg, "GLOBAL");
+        for (int i = 0; i < cn.node_count; ++i) {
+            clash_config_add_proxy(cfg, &cn.nodes[i]);
+            if (global_gi >= 0) clash_group_add_member_unique(&cfg->groups[global_gi], cn.nodes[i].name);
+        }
+        for (int i = 0; i < cn.relay_count; ++i) {
+            ClashProxyGroup* rg = clash_config_add_group(cfg, cn.relays[i].name, CLASH_GROUP_RELAY);
+            if (rg) {
+                rg->type = CLASH_GROUP_RELAY;
+                clash_group_add_member_unique(rg, cn.relays[i].node1);
+                clash_group_add_member_unique(rg, cn.relays[i].node2);
+            }
+            /* Re-fetch GLOBAL index in case groups array reallocated */
+            global_gi = clash_config_find_group(cfg, "GLOBAL");
+            if (global_gi >= 0) clash_group_add_member_unique(&cfg->groups[global_gi], cn.relays[i].name);
+        }
+        for (int i = 0; i < cn.group_add_count; ++i) {
+            int gi = clash_config_find_group(cfg, cn.group_adds[i].group_name);
+            if (gi >= 0) {
+                clash_group_add_member_unique(&cfg->groups[gi], cn.group_adds[i].member_name);
+            }
+        }
+        clash_custom_nodes_free(&cn);
+    }
+
+    /* 2. Prepend custom rules in reverse order so rule[0] stays highest priority */
+    ClashCustomRule* crules = NULL;
+    int rcount = 0;
+    if (clash_store_load_custom_rules(store, profile_id, &crules, &rcount) == 0 && rcount > 0) {
+        for (int i = rcount - 1; i >= 0; --i) {
+            char line[512];
+            if (strcmp(crules[i].type, "MATCH") == 0) {
+                snprintf(line, sizeof(line), "MATCH,%s", crules[i].proxy);
+            } else if (crules[i].no_resolve) {
+                snprintf(line, sizeof(line), "%s,%s,%s,no-resolve", crules[i].type, crules[i].payload, crules[i].proxy);
+            } else {
+                snprintf(line, sizeof(line), "%s,%s,%s", crules[i].type, crules[i].payload, crules[i].proxy);
+            }
+            clash_config_prepend_rule_line(cfg, line, NULL, 0);
+        }
+        free(crules);
+    }
+}
+
+/* --- GeoData Country.mmdb HTTPS Downloader --- */
+
+int clash_geodata_download_mmdb(const char* dest_path, bool use_proxy, const char* proxy_host, int proxy_port,
+                                char* err_buf, size_t err_size) {
+    if (!dest_path || !dest_path[0]) return -1;
+    static const char* urls[2] = {
+        "https://github.com/Dreamacro/maxmind-geoip/releases/latest/download/Country.mmdb",
+        "https://cdn.jsdelivr.net/gh/Dreamacro/maxmind-geoip@release/Country.mmdb"
+    };
+    for (int i = 0; i < 2; ++i) {
+        size_t len = 0;
+        char* data = fetch_subscription_http(urls[i], use_proxy, proxy_host, proxy_port,
+                                             &len, NULL, NULL, NULL, NULL, err_buf, err_size);
+        if (data && len > 100000) {
+            FILE* f = fopen(dest_path, "wb");
+            if (f) {
+                fwrite(data, 1, len, f);
+                fclose(f);
+                free(data);
+                /* Verify it's a valid MMDB */
+                mmdb* test = NULL;
+                if (mmdb_open(dest_path, &test) == 0) {
+                    mmdb_close(test);
+                    return 0;
+                }
+            }
+        }
+        free(data);
+    }
+    if (err_buf && !err_buf[0]) snprintf(err_buf, err_size, "Country.mmdb 下载失败，请尝试开启代理后重试");
+    return -1;
+}
+
+/* --- Pure-C WebDAV Basic Auth PUT/GET Backup of store.ini --- */
+
+static void base64_encode_str(const char* in, char* out, size_t out_sz) {
+    static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t len = strlen(in);
+    size_t o = 0;
+    for (size_t i = 0; i < len && o + 4 < out_sz; i += 3) {
+        uint32_t v = ((uint32_t)(unsigned char)in[i]) << 16;
+        if (i + 1 < len) v |= ((uint32_t)(unsigned char)in[i + 1]) << 8;
+        if (i + 2 < len) v |= (uint32_t)(unsigned char)in[i + 2];
+        out[o++] = tbl[(v >> 18) & 63];
+        out[o++] = tbl[(v >> 12) & 63];
+        out[o++] = (i + 1 < len) ? tbl[(v >> 6) & 63] : '=';
+        out[o++] = (i + 2 < len) ? tbl[v & 63] : '=';
+    }
+    out[o] = '\0';
+}
+
+static int webdav_request(const ClashAppStore* store, const char* method, bool use_proxy,
+                          const uint8_t* put_body, size_t put_len,
+                          uint8_t** get_body, size_t* get_len,
+                          char* err_buf, size_t err_size) {
+    if (!store || !store->webdav_url[0]) {
+        if (err_buf) snprintf(err_buf, err_size, "请先填写 WebDAV URL");
+        return -1;
+    }
+    char full_url[600];
+    size_t ulen = strlen(store->webdav_url);
+    snprintf(full_url, sizeof(full_url), "%s%spulse-c-store.ini",
+             store->webdav_url, (ulen > 0 && store->webdav_url[ulen - 1] == '/') ? "" : "/");
+
+    bool is_https = false;
+    char host[256] = {0}, path[512] = {0};
+    int port = 443;
+    if (parse_url_full(full_url, &is_https, host, sizeof(host), &port, path, sizeof(path)) != 0) {
+        if (err_buf) snprintf(err_buf, err_size, "WebDAV URL 格式无效");
+        return -1;
+    }
+
+    RemoteStream stream;
+    if (use_proxy && store->mixed_port > 0) {
+        if (remote_stream_connect(&stream, "127.0.0.1", store->mixed_port) != 0) {
+            if (err_buf) snprintf(err_buf, err_size, "无法连接本地代理");
+            return -1;
+        }
+        char creq[512];
+        int clen = snprintf(creq, sizeof(creq), "CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n\r\n", host, port, host, port);
+        if (remote_stream_send(&stream, (const uint8_t*)creq, (size_t)clen) != 0) {
+            remote_stream_close(&stream);
+            return -1;
+        }
+        char cresp[512];
+        int cr = remote_stream_recv(&stream, (uint8_t*)cresp, sizeof(cresp) - 1);
+        if (cr <= 0 || strstr(cresp, " 200 ") == NULL) {
+            remote_stream_close(&stream);
+            if (err_buf) snprintf(err_buf, err_size, "代理 CONNECT 失败");
+            return -1;
+        }
+    } else {
+        if (remote_stream_connect(&stream, host, port) != 0) {
+            if (err_buf) snprintf(err_buf, err_size, "无法连接 WebDAV 服务器 %s:%d", host, port);
+            return -1;
+        }
+    }
+
+    if (is_https && remote_stream_enable_tls(&stream, host, 1) != 0) {
+        remote_stream_close(&stream);
+        if (err_buf) snprintf(err_buf, err_size, "WebDAV TLS 握手失败");
+        return -1;
+    }
+
+    char auth_hdr[512] = {0};
+    if (store->webdav_user[0]) {
+        char creds[300], b64[420];
+        snprintf(creds, sizeof(creds), "%s:%s", store->webdav_user, store->webdav_pass);
+        base64_encode_str(creds, b64, sizeof(b64));
+        snprintf(auth_hdr, sizeof(auth_hdr), "Authorization: Basic %s\r\n", b64);
+    }
+
+    char req[1536];
+    int rlen = snprintf(req, sizeof(req),
+        "%s %s HTTP/1.1\r\n"
+        "Host: %s\r\n"
+        "%s"
+        "User-Agent: Pulse-C/2.0\r\n"
+        "Content-Length: %zu\r\n"
+        "Connection: close\r\n\r\n",
+        method, path, host, auth_hdr, put_len);
+
+    if (remote_stream_send(&stream, (const uint8_t*)req, (size_t)rlen) != 0 ||
+        (put_len > 0 && remote_stream_send(&stream, put_body, put_len) != 0)) {
+        remote_stream_close(&stream);
+        if (err_buf) snprintf(err_buf, err_size, "WebDAV 请求发送失败");
+        return -1;
+    }
+
+    size_t cap = 16384, tot = 0;
+    uint8_t* raw = (uint8_t*)malloc(cap);
+    if (!raw) { remote_stream_close(&stream); return -1; }
+    for (;;) {
+        if (tot + 4096 >= cap) {
+            cap *= 2;
+            if (cap > 8 * 1024 * 1024) break;
+            uint8_t* grown = (uint8_t*)realloc(raw, cap);
+            if (!grown) break;
+            raw = grown;
+        }
+        int n = remote_stream_recv(&stream, raw + tot, 4096);
+        if (n <= 0) break;
+        tot += (size_t)n;
+    }
+    raw[tot] = '\0';
+    remote_stream_close(&stream);
+
+    int status = 0;
+    sscanf((const char*)raw, "HTTP/%*s %d", &status);
+    if (status < 200 || status >= 300) {
+        free(raw);
+        if (err_buf) snprintf(err_buf, err_size, "WebDAV 服务器返回 HTTP %d", status);
+        return -1;
+    }
+
+    if (get_body && get_len) {
+        char* sep = strstr((char*)raw, "\r\n\r\n");
+        if (sep) {
+            size_t hlen = (size_t)(sep - (char*)raw) + 4;
+            size_t blen = tot - hlen;
+            uint8_t* out = (uint8_t*)malloc(blen + 1);
+            if (out) {
+                memcpy(out, raw + hlen, blen);
+                out[blen] = '\0';
+                *get_body = out;
+                *get_len = blen;
+            }
+        }
+    }
+    free(raw);
+    return 0;
+}
+
+int clash_webdav_upload(const ClashAppStore* store, bool use_proxy, char* err_buf, size_t err_size) {
+    char path[CONFIG_PATH_LEN];
+    snprintf(path, sizeof(path), "%s/store.ini", store->data_dir);
+    FILE* f = fopen(path, "rb");
+    if (!f) {
+        if (err_buf) snprintf(err_buf, err_size, "找不到本地 store.ini");
+        return -1;
+    }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint8_t* buf = (uint8_t*)malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return -1; }
+    size_t rn = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    int rc = webdav_request(store, "PUT", use_proxy, buf, rn, NULL, NULL, err_buf, err_size);
+    free(buf);
+    return rc;
+}
+
+int clash_webdav_download(ClashAppStore* store, bool use_proxy, char* err_buf, size_t err_size) {
+    uint8_t* data = NULL;
+    size_t len = 0;
+    if (webdav_request(store, "GET", use_proxy, NULL, 0, &data, &len, err_buf, err_size) != 0 || !data) {
+        free(data);
+        return -1;
+    }
+    char path[CONFIG_PATH_LEN];
+    snprintf(path, sizeof(path), "%s/store.ini", store->data_dir);
+    FILE* f = fopen(path, "wb");
+    if (!f) { free(data); return -1; }
+    fwrite(data, 1, len, f);
+    fclose(f);
+    free(data);
+    return clash_store_load(store);
 }

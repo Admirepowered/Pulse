@@ -14,6 +14,7 @@ typedef pthread_t ClashThread;
 #endif
 
 #define CLASH_MAX_LOG_SUBS 16
+#define CLASH_FAKEIP_POOL_SIZE 4096
 
 typedef struct {
     bool active;
@@ -23,9 +24,16 @@ typedef struct {
     int count;
 } ClashLogSub;
 
+typedef struct {
+    uint32_t ipv4_be;
+    char host[256];
+    int64_t last_used_ms;
+} ClashFakeIpEntry;
+
 struct ClashEngine {
     ClashMutex lock;
     ClashConfig* config;
+    char data_dir[CONFIG_PATH_LEN];
 
     bool running;
     bool stop_requested;
@@ -37,19 +45,33 @@ struct ClashEngine {
     bool ticker_running;
     ClashThread ticker_thread;
 
-    /* Controller state */
+    /* Optional HTTP Controller state (disabled by default in embedded UI!) */
+    bool controller_enabled;
     bool controller_running;
     bool controller_stop;
     SOCKET controller_socket;
     ClashThread controller_thread;
-    char controller_addr[128];        /* Explicit CLI/UI override (empty = use config) */
-    char controller_secret[128];      /* Explicit CLI/UI override (empty = use config) */
-    char active_controller_addr[128]; /* Currently bound controller addr */
+    char controller_addr[128];
+    char controller_secret[128];
+    char active_controller_addr[128];
     char active_controller_secret[128];
 
-    /* Traffic & connections */
+    /* TUN runtime */
+    ClashTunConfig tun_config;
+    ClashTunRuntime* tun_runtime;
+    char tun_status[256];
+
+    /* Fake-IP DNS bidirectional cache */
+    ClashMutex dns_lock;
+    ClashFakeIpEntry fakeip_entries[CLASH_FAKEIP_POOL_SIZE];
+    int fakeip_next_slot;
+
+    /* Traffic & connections (active + closed history) */
     uint64_t next_conn_id;
     ClashConnection connections[CLASH_MAX_CONNECTIONS];
+    ClashConnection closed_connections[CLASH_MAX_CLOSED_CONNECTIONS];
+    int closed_head;
+    int closed_count;
     uint64_t up_total;
     uint64_t down_total;
     uint64_t last_up_total;
@@ -83,5 +105,14 @@ void clash_sleep_ms(int ms);
 int clash_engine_log_subscribe(ClashEngine* engine, ClashLogEntry* initial_out, int max_initial, int* out_initial_count);
 void clash_engine_log_unsubscribe(ClashEngine* engine, int sub_id);
 bool clash_engine_log_pop(ClashEngine* engine, int sub_id, ClashLogEntry* out);
+
+/* TUN platform lifecycle (tun_device_win.c / tun_device_posix.c) */
+ClashTunRuntime* clash_tun_runtime_start(ClashEngine* engine, const ClashTunConfig* cfg,
+                                         char* err_buf, size_t err_size);
+void clash_tun_runtime_stop(ClashTunRuntime* rt);
+bool clash_tun_runtime_is_running(const ClashTunRuntime* rt);
+
+/* Helper for loopback socket pair shared by delay probing, chaining & TUN TCP */
+int clash_create_loopback_pair(SOCKET pair[2]);
 
 #endif /* PULSE_CLASH_ENGINE_INTERNAL_H */

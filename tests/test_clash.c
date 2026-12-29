@@ -236,12 +236,39 @@ static void test_engine_controller_and_proxy(void) {
 
     ClashEngine* engine = clash_engine_create();
     CHECK(engine != NULL);
+    /* Verify zero-controller-port default (embedded UI mode) */
+    CHECK(!clash_engine_get_controller_enabled(engine));
     char err[256] = {0};
     CHECK(clash_engine_load_yaml(engine, yaml, NULL, err, sizeof(err)) == 0);
     CHECK(clash_engine_start(engine, err, sizeof(err)) == 0);
-    sleep_ms(150);
+    sleep_ms(120);
 
+    /* Controller port 19291 must NOT be bound when controller_enabled == false */
     char resp[4096];
+    CHECK(!clash_controller_is_running(engine));
+    CHECK(http_raw_request("127.0.0.1", 19291,
+           "GET /version HTTP/1.1\r\nHost: 127.0.0.1:19291\r\nConnection: close\r\n\r\n",
+           resp, sizeof(resp)) < 0);
+
+    /* Direct proxy forwarding & in-process control work with ZERO controller port */
+    CHECK(clash_engine_select_proxy(engine, "Proxy", "DummyNode"));
+    char proxy_req[512];
+    snprintf(proxy_req, sizeof(proxy_req),
+             "GET http://127.0.0.1:%d/ping HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nConnection: close\r\n\r\n",
+             origin_port, origin_port);
+    CHECK(http_raw_request("127.0.0.1", 48997, proxy_req, resp, sizeof(resp)) > 0);
+    CHECK(strstr(resp, "hello-pulse") != NULL);
+
+    /* Closed connections history recorded in-process */
+    sleep_ms(80);
+    ClashConnection closed_list[16];
+    CHECK(clash_engine_get_closed_connections(engine, closed_list, 16) >= 1);
+
+    /* Now explicitly enable optional HTTP controller on 19291 and test REST API */
+    clash_engine_set_controller_enabled(engine, true);
+    sleep_ms(120);
+    CHECK(clash_controller_is_running(engine));
+
     /* 1. Unauthorized without token */
     CHECK(http_raw_request("127.0.0.1", 19291,
            "GET /version HTTP/1.1\r\nHost: 127.0.0.1:19291\r\nConnection: close\r\n\r\n",
@@ -264,14 +291,6 @@ static void test_engine_controller_and_proxy(void) {
            "PUT /proxies/Proxy HTTP/1.1\r\nHost: 127.0.0.1:19291\r\nAuthorization: Bearer test-token\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{\"name\":\"DummyNode\"}",
            resp, sizeof(resp)) > 0);
     CHECK(strstr(resp, "204 No Content") != NULL);
-
-    /* 4. Real HTTP proxy forward through mixed-port 48997 -> mock origin */
-    char proxy_req[512];
-    snprintf(proxy_req, sizeof(proxy_req),
-             "GET http://127.0.0.1:%d/ping HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nConnection: close\r\n\r\n",
-             origin_port, origin_port);
-    CHECK(http_raw_request("127.0.0.1", 48997, proxy_req, resp, sizeof(resp)) > 0);
-    CHECK(strstr(resp, "hello-pulse") != NULL);
 
     /* 5. Verify traffic counters incremented */
     ClashTrafficStats st;
@@ -368,6 +387,260 @@ static void test_mmdb_and_relay(void) {
     printf("[PASS] test_mmdb_and_relay\n");
 }
 
+/* --- Synthetic Pure-C TUN Stack E2E Test (ICMP + Fake-IP DNS + Full TCP HTTP Relay) --- */
+
+typedef struct {
+    bool got_icmp_reply;
+    bool got_dns_reply;
+    uint32_t dns_fakeip_be;
+    bool got_syn_ack;
+    uint32_t server_isn;
+    uint32_t server_ack;
+    char http_payload[2048];
+    size_t http_payload_len;
+} TunCapture;
+
+static int tun_test_write_cb(const uint8_t* pkt, size_t len, void* user) {
+    TunCapture* cap = (TunCapture*)user;
+    if (len < 20 || (pkt[0] >> 4) != 4) return 0;
+    size_t ihl = (size_t)((pkt[0] & 0x0Fu) * 4u);
+    uint8_t proto = pkt[9];
+    if (proto == 1 && len >= ihl + 8 && pkt[ihl] == 0) {
+        cap->got_icmp_reply = true;
+    } else if (proto == 17 && len >= ihl + 8 + 12) {
+        const uint8_t* dns = pkt + ihl + 8;
+        size_t dlen = len - ihl - 8;
+        if ((dns[2] & 0x80u) && dns[7] >= 1 && dlen >= 16) {
+            cap->got_dns_reply = true;
+            memcpy(&cap->dns_fakeip_be, dns + dlen - 4, 4);
+        }
+    } else if (proto == 6 && len >= ihl + 20) {
+        const uint8_t* tcp = pkt + ihl;
+        size_t doff = (size_t)((tcp[12] >> 4) * 4u);
+        uint8_t flags = tcp[13];
+        uint32_t seq = ((uint32_t)tcp[4] << 24) | ((uint32_t)tcp[5] << 16) | ((uint32_t)tcp[6] << 8) | tcp[7];
+        uint32_t ack = ((uint32_t)tcp[8] << 24) | ((uint32_t)tcp[9] << 16) | ((uint32_t)tcp[10] << 8) | tcp[11];
+        if ((flags & 0x12u) == 0x12u) { /* SYN+ACK */
+            cap->got_syn_ack = true;
+            cap->server_isn = seq;
+            cap->server_ack = ack;
+        }
+        if (len > ihl + doff) {
+            size_t plen = len - ihl - doff;
+            if (cap->http_payload_len + plen < sizeof(cap->http_payload)) {
+                memcpy(cap->http_payload + cap->http_payload_len, tcp + doff, plen);
+                cap->http_payload_len += plen;
+                cap->http_payload[cap->http_payload_len] = '\0';
+            }
+        }
+    }
+    return 0;
+}
+
+static void build_test_ipv4_hdr(uint8_t* pkt, size_t total_len, uint8_t proto, uint32_t src_be, uint32_t dst_be) {
+    memset(pkt, 0, 20);
+    pkt[0] = 0x45;
+    pkt[2] = (uint8_t)((total_len >> 8) & 0xFF);
+    pkt[3] = (uint8_t)(total_len & 0xFF);
+    pkt[8] = 64;
+    pkt[9] = proto;
+    memcpy(pkt + 12, &src_be, 4);
+    memcpy(pkt + 16, &dst_be, 4);
+}
+
+static void test_tun_stack_and_customizations(void) {
+    printf("[TEST] test_tun_stack_and_customizations...\n");
+    platform_init_network();
+
+    /* 1. Network interface enumeration */
+    ClashNetInterface ifaces[CLASH_MAX_NET_INTERFACES];
+    int ifn = clash_list_network_interfaces(ifaces, CLASH_MAX_NET_INTERFACES);
+    CHECK(ifn >= 1);
+
+    /* 2. Start local mock HTTP origin for TUN TCP E2E */
+    MockOrigin mo = { INVALID_SOCKET, 0 };
+    mo.listen_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    CHECK(mo.listen_sock != INVALID_SOCKET);
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sin.sin_port = 0;
+    CHECK(bind(mo.listen_sock, (struct sockaddr*)&sin, (int)sizeof(sin)) == 0);
+    CHECK(listen(mo.listen_sock, 4) == 0);
+    socklen_t slen = (socklen_t)sizeof(sin);
+    CHECK(getsockname(mo.listen_sock, (struct sockaddr*)&sin, &slen) == 0);
+    uint16_t origin_port = ntohs(sin.sin_port);
+#if PLATFORM_IS_WINDOWS
+    HANDLE moh = (HANDLE)_beginthreadex(NULL, 0, mock_origin_thread, &mo, 0, NULL);
+#else
+    pthread_t mot;
+    pthread_create(&mot, NULL, mock_origin_thread, &mo);
+#endif
+
+    const char* yaml =
+        "mixed-port: 48995\n"
+        "mode: rule\n"
+        "hosts:\n"
+        "  tun-origin.test: 127.0.0.1\n"
+        "proxies:\n"
+        "  - { name: BaseNode, type: socks5, server: 127.0.0.1, port: 19998 }\n"
+        "proxy-groups:\n"
+        "  - { name: Proxy, type: select, proxies: [BaseNode, DIRECT] }\n"
+        "rules:\n"
+        "  - DOMAIN,tun-origin.test,DIRECT\n"
+        "  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve\n"
+        "  - MATCH,Proxy\n";
+
+    ClashEngine* engine = clash_engine_create();
+    CHECK(engine != NULL);
+    CHECK(clash_engine_load_yaml(engine, yaml, NULL, NULL, 0) == 0);
+    clash_runtime_set_active_engine(engine);
+
+    TunCapture cap;
+    memset(&cap, 0, sizeof(cap));
+    uint32_t tun_ip_be = 0, dns_ip_be = 0, lo_ip_be = 0;
+    inet_pton(AF_INET, "198.18.0.1", &tun_ip_be);
+    inet_pton(AF_INET, "198.18.0.2", &dns_ip_be);
+    inet_pton(AF_INET, "127.0.0.1", &lo_ip_be);
+
+    ClashTunStack* stack = clash_tun_stack_create(engine, tun_test_write_cb, &cap, tun_ip_be, 1500, "any:53");
+    CHECK(stack != NULL);
+
+    /* 2a. ICMP Echo Request -> Echo Reply */
+    uint8_t icmp_pkt[28];
+    build_test_ipv4_hdr(icmp_pkt, sizeof(icmp_pkt), 1, tun_ip_be, dns_ip_be);
+    memset(icmp_pkt + 20, 0, 8);
+    icmp_pkt[20] = 8; /* Echo Request */
+    clash_tun_stack_input_packet(stack, icmp_pkt, sizeof(icmp_pkt));
+    CHECK(cap.got_icmp_reply);
+
+    /* 2b. UDP DNS Hijack -> Fake-IP A response + reverse domain recovery */
+    uint8_t dns_q[] = {
+        0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        3, 'w','w','w', 6, 'g','o','o','g','l','e', 3, 'c','o','m', 0,
+        0x00, 0x01, 0x00, 0x01
+    };
+    uint8_t udp_pkt[20 + 8 + sizeof(dns_q)];
+    build_test_ipv4_hdr(udp_pkt, sizeof(udp_pkt), 17, tun_ip_be, dns_ip_be);
+    udp_pkt[20] = 0xC0; udp_pkt[21] = 0x01; /* src port 49153 */
+    udp_pkt[22] = 0x00; udp_pkt[23] = 53;   /* dst port 53 */
+    uint16_t ulen = (uint16_t)(8 + sizeof(dns_q));
+    udp_pkt[24] = (uint8_t)(ulen >> 8); udp_pkt[25] = (uint8_t)(ulen & 0xFF);
+    udp_pkt[26] = 0; udp_pkt[27] = 0;
+    memcpy(udp_pkt + 28, dns_q, sizeof(dns_q));
+    clash_tun_stack_input_packet(stack, udp_pkt, sizeof(udp_pkt));
+    CHECK(cap.got_dns_reply);
+    CHECK(clash_dns_is_fakeip(cap.dns_fakeip_be));
+    char recovered[128] = {0};
+    CHECK(clash_dns_lookup_fakeip(engine, cap.dns_fakeip_be, recovered, sizeof(recovered)));
+    CHECK(strcmp(recovered, "www.google.com") == 0);
+
+    /* 2c. Full TUN TCP 3-way handshake + HTTP GET forwarded through ClashEngine -> MockOrigin! */
+    uint8_t syn_pkt[40];
+    build_test_ipv4_hdr(syn_pkt, sizeof(syn_pkt), 6, tun_ip_be, lo_ip_be);
+    memset(syn_pkt + 20, 0, 20);
+    syn_pkt[20] = 0xD0; syn_pkt[21] = 0x01; /* src port 53249 */
+    syn_pkt[22] = (uint8_t)(origin_port >> 8); syn_pkt[23] = (uint8_t)(origin_port & 0xFF);
+    syn_pkt[27] = 100; /* client ISN = 100 */
+    syn_pkt[32] = 0x50; /* data off 20 */
+    syn_pkt[33] = 0x02; /* SYN */
+    syn_pkt[34] = 0xFF; syn_pkt[35] = 0xFF;
+    clash_tun_stack_input_packet(stack, syn_pkt, sizeof(syn_pkt));
+    CHECK(cap.got_syn_ack);
+    CHECK(cap.server_ack == 101);
+
+    /* Send ACK + HTTP GET payload */
+    const char* get_req = "GET /tun-ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    size_t glen = strlen(get_req);
+    uint8_t data_pkt[256];
+    build_test_ipv4_hdr(data_pkt, 40 + glen, 6, tun_ip_be, lo_ip_be);
+    memset(data_pkt + 20, 0, 20);
+    data_pkt[20] = 0xD0; data_pkt[21] = 0x01;
+    data_pkt[22] = (uint8_t)(origin_port >> 8); data_pkt[23] = (uint8_t)(origin_port & 0xFF);
+    uint32_t cseq = 101, cack = cap.server_isn + 1;
+    data_pkt[24] = (uint8_t)(cseq >> 24); data_pkt[25] = (uint8_t)(cseq >> 16); data_pkt[26] = (uint8_t)(cseq >> 8); data_pkt[27] = (uint8_t)cseq;
+    data_pkt[28] = (uint8_t)(cack >> 24); data_pkt[29] = (uint8_t)(cack >> 16); data_pkt[30] = (uint8_t)(cack >> 8); data_pkt[31] = (uint8_t)cack;
+    data_pkt[32] = 0x50;
+    data_pkt[33] = 0x18; /* PSH | ACK */
+    data_pkt[34] = 0xFF; data_pkt[35] = 0xFF;
+    memcpy(data_pkt + 40, get_req, glen);
+    clash_tun_stack_input_packet(stack, data_pkt, 40 + glen);
+
+    for (int i = 0; i < 40 && !strstr(cap.http_payload, "hello-pulse"); ++i) {
+        sleep_ms(25);
+    }
+    CHECK(strstr(cap.http_payload, "hello-pulse") != NULL);
+
+    clash_tun_stack_destroy(stack);
+    clash_engine_destroy(engine);
+
+    mo.stop = 1;
+    shutdown(mo.listen_sock, SD_BOTH);
+    closesocket(mo.listen_sock);
+#if PLATFORM_IS_WINDOWS
+    WaitForSingleObject(moh, 2000);
+    CloseHandle(moh);
+#else
+    pthread_join(mot, NULL);
+#endif
+
+    /* 3. Custom Nodes + Relay Chain + Group Injection + Custom Rules persistence */
+    ClashAppStore store;
+    clash_store_init(&store, "build-test-store");
+    CHECK(clash_store_import_yaml_text(&store, "UnitProf", yaml, NULL, 0) == 0);
+    const ClashProfileItem* ap = clash_store_active_profile(&store);
+    CHECK(ap != NULL);
+
+    EndpointConfig custom_ep;
+    memset(&custom_ep, 0, sizeof(custom_ep));
+    custom_ep.enabled = true;
+    custom_ep.type = ENDPOINT_TYPE_SOCKS5;
+    snprintf(custom_ep.name, sizeof(custom_ep.name), "CustomNode1");
+    snprintf(custom_ep.server, sizeof(custom_ep.server), "127.0.0.1");
+    custom_ep.port = 1088;
+    CHECK(clash_store_add_custom_node(&store, ap->id, &custom_ep, "Proxy") == 0);
+
+    ClashRelayChain rc;
+    memset(&rc, 0, sizeof(rc));
+    snprintf(rc.name, sizeof(rc.name), "MyRelayChain");
+    snprintf(rc.node1, sizeof(rc.node1), "CustomNode1");
+    snprintf(rc.node2, sizeof(rc.node2), "BaseNode");
+    snprintf(rc.target_groups, sizeof(rc.target_groups), "Proxy");
+    CHECK(clash_store_add_relay_chain(&store, ap->id, &rc) == 0);
+
+    ClashCustomRule cr;
+    memset(&cr, 0, sizeof(cr));
+    snprintf(cr.type, sizeof(cr.type), "DOMAIN");
+    snprintf(cr.payload, sizeof(cr.payload), "custom-override.test");
+    snprintf(cr.proxy, sizeof(cr.proxy), "DIRECT");
+    CHECK(clash_store_save_custom_rules(&store, ap->id, &cr, 1) == 0);
+
+    ClashConfig* merged = clash_config_create();
+    CHECK(clash_config_load_yaml_file(merged, ap->file_path, NULL, 0) == 0);
+    clash_store_apply_profile_customizations(&store, ap->id, merged);
+
+    CHECK(clash_config_find_proxy(merged, "CustomNode1") >= 0);
+    int rgi = clash_config_find_group(merged, "MyRelayChain");
+    CHECK(rgi >= 0 && merged->groups[rgi].type == CLASH_GROUP_RELAY);
+    /* Verify MyRelayChain was injected into Proxy group */
+    int pgi = clash_config_find_group(merged, "Proxy");
+    bool found_in_proxy = false;
+    for (int i = 0; pgi >= 0 && i < merged->groups[pgi].member_count; ++i) {
+        if (strcmp(merged->groups[pgi].members[i], "MyRelayChain") == 0) found_in_proxy = true;
+    }
+    CHECK(found_in_proxy);
+
+    /* Verify prepended custom rule takes highest priority */
+    ClashMatchResult cm;
+    clash_config_match(merged, "custom-override.test", "", 443, "127.0.0.1", 0, false, NULL, &cm);
+    CHECK(cm.action == ROUTE_ACTION_DIRECT);
+
+    clash_config_destroy(merged);
+    clash_store_free(&store);
+    printf("[PASS] test_tun_stack_and_customizations\n");
+}
+
 #if PLATFORM_IS_WINDOWS
 static LONG WINAPI crash_handler(EXCEPTION_POINTERS* ep) {
     fprintf(stderr, "CRASH code=0x%08lx addr=0x%p base=0x%p\n",
@@ -388,6 +661,7 @@ int main(void) {
     test_yaml_and_hosts();
     test_engine_controller_and_proxy();
     test_mmdb_and_relay();
+    test_tun_stack_and_customizations();
     printf("ALL PULSE-C CLASH TESTS PASSED!\n");
     return 0;
 }

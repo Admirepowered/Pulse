@@ -8,8 +8,10 @@
 #include <openssl/hmac.h>
 #include <openssl/md5.h>
 #include <openssl/rand.h>
+#include <openssl/sha.h>
 #include "core/proxy.h"
 #include "outbounds/stream.h"
+#include "clash/clash.h"
 
 #define VMESS_VERSION 0x01
 #define VMESS_OPT_CHUNK_STREAM 0x01
@@ -35,6 +37,7 @@ typedef struct {
     uint32_t request_chunk_count;
     uint32_t response_chunk_count;
     VMessBodySecurity security;
+    int is_aead;
 } VMessSession;
 
 static int report_vmess_failure(SOCKET client_socket, const ProxySession* session) {
@@ -289,9 +292,104 @@ static int vmess_aead_decrypt(const EVP_CIPHER* cipher_type, const uint8_t* key,
     return 0;
 }
 
+static int vmess_aead_encrypt_aad(const EVP_CIPHER* cipher_type, const uint8_t* key,
+    const uint8_t* nonce, size_t nonce_len, const uint8_t* aad, size_t aad_len,
+    const uint8_t* plaintext, size_t plaintext_len, uint8_t* out, size_t* out_len) {
+    EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+    int written = 0;
+    int final_written = 0;
+    int aad_out = 0;
+
+    if (ctx == NULL) return -1;
+    if (EVP_EncryptInit_ex(ctx, cipher_type, NULL, NULL, NULL) != 1 ||
+        EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_IVLEN, (int)nonce_len, NULL) != 1 ||
+        EVP_EncryptInit_ex(ctx, NULL, NULL, key, nonce) != 1 ||
+        (aad != NULL && aad_len > 0 && EVP_EncryptUpdate(ctx, NULL, &aad_out, aad, (int)aad_len) != 1) ||
+        EVP_EncryptUpdate(ctx, out, &written, plaintext, (int)plaintext_len) != 1 ||
+        EVP_EncryptFinal_ex(ctx, out + written, &final_written) != 1 ||
+        EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_GET_TAG, VMESS_AEAD_TAG_SIZE, out + written + final_written) != 1) {
+        EVP_CIPHER_CTX_free(ctx);
+        return -1;
+    }
+    *out_len = (size_t)(written + final_written + VMESS_AEAD_TAG_SIZE);
+    EVP_CIPHER_CTX_free(ctx);
+    return 0;
+}
+
+static int vmess_aead_decrypt_aad(const EVP_CIPHER* cipher_type, const uint8_t* key,
+    const uint8_t* nonce, size_t nonce_len, const uint8_t* aad, size_t aad_len,
+    const uint8_t* ciphertext, size_t ciphertext_len, uint8_t* out, size_t* out_len) {
+    EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+    int written = 0;
+    int final_written = 0;
+    int aad_out = 0;
+    size_t data_len = 0;
+
+    if (ctx == NULL || ciphertext_len < VMESS_AEAD_TAG_SIZE) {
+        EVP_CIPHER_CTX_free(ctx);
+        return -1;
+    }
+    data_len = ciphertext_len - VMESS_AEAD_TAG_SIZE;
+    if (EVP_DecryptInit_ex(ctx, cipher_type, NULL, NULL, NULL) != 1 ||
+        EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_IVLEN, (int)nonce_len, NULL) != 1 ||
+        EVP_DecryptInit_ex(ctx, NULL, NULL, key, nonce) != 1 ||
+        (aad != NULL && aad_len > 0 && EVP_DecryptUpdate(ctx, NULL, &aad_out, aad, (int)aad_len) != 1) ||
+        EVP_DecryptUpdate(ctx, out, &written, ciphertext, (int)data_len) != 1 ||
+        EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_TAG, VMESS_AEAD_TAG_SIZE, (void*)(ciphertext + data_len)) != 1 ||
+        EVP_DecryptFinal_ex(ctx, out + written, &final_written) != 1) {
+        EVP_CIPHER_CTX_free(ctx);
+        return -1;
+    }
+    *out_len = (size_t)(written + final_written);
+    EVP_CIPHER_CTX_free(ctx);
+    return 0;
+}
+
+/* Recursive V2Ray VMess AEAD KDF (nested HMAC over base HMAC-SHA256("VMess AEAD KDF")) */
+static void vmess_kdf_eval(int depth, const uint8_t* const* keys, const size_t* key_lens,
+                           const uint8_t* msg, size_t msg_len, uint8_t out[32]) {
+    if (depth == 0) {
+        unsigned int olen = 32;
+        HMAC(EVP_sha256(), "VMess AEAD KDF", 14, msg, msg_len, out, &olen);
+        return;
+    }
+    uint8_t kblock[64];
+    memset(kblock, 0, sizeof(kblock));
+    const uint8_t* k = keys[depth - 1];
+    size_t klen = key_lens[depth - 1];
+    if (klen > 64) {
+        vmess_kdf_eval(depth - 1, keys, key_lens, k, klen, kblock);
+    } else {
+        memcpy(kblock, k, klen);
+    }
+    uint8_t* inner = (uint8_t*)malloc(64 + msg_len);
+    uint8_t outer[64 + 32];
+    if (!inner) { memset(out, 0, 32); return; }
+    for (int i = 0; i < 64; ++i) {
+        inner[i] = kblock[i] ^ 0x36u;
+        outer[i] = kblock[i] ^ 0x5cu;
+    }
+    memcpy(inner + 64, msg, msg_len);
+    vmess_kdf_eval(depth - 1, keys, key_lens, inner, 64 + msg_len, outer + 64);
+    free(inner);
+    vmess_kdf_eval(depth - 1, keys, key_lens, outer, sizeof(outer), out);
+}
+
+static uint32_t vmess_crc32_ieee(const uint8_t* data, size_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; ++b) {
+            crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+        }
+    }
+    return ~crc;
+}
+
 static int vmess_init_session(const EndpointConfig* endpoint, VMessSession* session) {
     memset(session, 0, sizeof(*session));
     session->security = parse_vmess_security(endpoint);
+    session->is_aead = (endpoint->vmess.alter_id == 0) ? 1 : 0;
 
     if (RAND_bytes(session->request_body_key, sizeof(session->request_body_key)) != 1 ||
         RAND_bytes(session->request_body_iv, sizeof(session->request_body_iv)) != 1 ||
@@ -299,9 +397,156 @@ static int vmess_init_session(const EndpointConfig* endpoint, VMessSession* sess
         return -1;
     }
 
-    MD5(session->request_body_key, sizeof(session->request_body_key), session->response_body_key);
-    MD5(session->request_body_iv, sizeof(session->request_body_iv), session->response_body_iv);
+    if (session->is_aead) {
+        uint8_t hkey[32], hiv[32];
+        SHA256(session->request_body_key, sizeof(session->request_body_key), hkey);
+        SHA256(session->request_body_iv, sizeof(session->request_body_iv), hiv);
+        memcpy(session->response_body_key, hkey, 16);
+        memcpy(session->response_body_iv, hiv, 16);
+    } else {
+        MD5(session->request_body_key, sizeof(session->request_body_key), session->response_body_key);
+        MD5(session->request_body_iv, sizeof(session->request_body_iv), session->response_body_iv);
+    }
     return 0;
+}
+
+static int vmess_build_aead_header(const EndpointConfig* endpoint, const ProxySession* proxy_session,
+                                   const VMessSession* session, uint8_t** out, size_t* out_len) {
+    uint8_t uuid[16], cmd_key[16];
+    if (uuid_to_bytes(endpoint->vmess.uuid, uuid) != 0) return -1;
+    vmess_make_cmd_key(uuid, cmd_key);
+
+    /* Build plaintext VMess request header */
+    uint8_t plain[512], dest[300];
+    size_t plain_len = 0, dest_len = 0;
+    plain[plain_len++] = VMESS_VERSION;
+    memcpy(plain + plain_len, session->request_body_iv, 16); plain_len += 16;
+    memcpy(plain + plain_len, session->request_body_key, 16); plain_len += 16;
+    plain[plain_len++] = session->response_header;
+    plain[plain_len++] = VMESS_OPT_CHUNK_STREAM;
+    plain[plain_len++] = vmess_security_byte(session->security);
+    plain[plain_len++] = 0x00;
+    plain[plain_len++] = VMESS_CMD_TCP;
+    if (vmess_encode_destination(&proxy_session->destination, dest, sizeof(dest), &dest_len) != 0) return -1;
+    memcpy(plain + plain_len, dest, dest_len);
+    plain_len += dest_len;
+    uint32_t fnv = fnv1a32(plain, plain_len);
+    plain[plain_len++] = (uint8_t)((fnv >> 24) & 0xFF);
+    plain[plain_len++] = (uint8_t)((fnv >> 16) & 0xFF);
+    plain[plain_len++] = (uint8_t)((fnv >> 8) & 0xFF);
+    plain[plain_len++] = (uint8_t)(fnv & 0xFF);
+
+    /* 1. AuthID = AES-128-ECB(KDF16(cmd_key, "AES Auth ID Encryption"), [be64(ts), rand4, be32(crc32)]) */
+    uint8_t auth_plain[16], auth_id[16], auth_key32[32];
+    uint64_t ts = (uint64_t)time(NULL);
+    for (int i = 0; i < 8; ++i) auth_plain[i] = (uint8_t)((ts >> ((7 - i) * 8)) & 0xFF);
+    RAND_bytes(auth_plain + 8, 4);
+    uint32_t c32 = vmess_crc32_ieee(auth_plain, 12);
+    auth_plain[12] = (uint8_t)((c32 >> 24) & 0xFF);
+    auth_plain[13] = (uint8_t)((c32 >> 16) & 0xFF);
+    auth_plain[14] = (uint8_t)((c32 >> 8) & 0xFF);
+    auth_plain[15] = (uint8_t)(c32 & 0xFF);
+
+    const uint8_t* auth_paths[1] = { (const uint8_t*)"AES Auth ID Encryption" };
+    const size_t auth_plens[1] = { 22 };
+    vmess_kdf_eval(1, auth_paths, auth_plens, cmd_key, 16, auth_key32);
+
+    EVP_CIPHER_CTX* ecb = EVP_CIPHER_CTX_new();
+    int w1 = 0, w2 = 0;
+    if (!ecb ||
+        EVP_EncryptInit_ex(ecb, EVP_aes_128_ecb(), NULL, auth_key32, NULL) != 1 ||
+        EVP_CIPHER_CTX_set_padding(ecb, 0) != 1 ||
+        EVP_EncryptUpdate(ecb, auth_id, &w1, auth_plain, 16) != 1 ||
+        EVP_EncryptFinal_ex(ecb, auth_id + w1, &w2) != 1) {
+        EVP_CIPHER_CTX_free(ecb);
+        return -1;
+    }
+    EVP_CIPHER_CTX_free(ecb);
+
+    /* 2. Random 8-byte connection nonce */
+    uint8_t conn_nonce[8];
+    RAND_bytes(conn_nonce, sizeof(conn_nonce));
+
+    /* 3. Encrypt 2-byte header length with AES-128-GCM (AAD = auth_id) */
+    uint8_t len_key32[32], len_iv32[32], hdr_key32[32], hdr_iv32[32];
+    const uint8_t* lk_p[3] = { (const uint8_t*)"VMess Header AEAD Key_Length", auth_id, conn_nonce };
+    const size_t   lk_l[3] = { 28, 16, 8 };
+    const uint8_t* li_p[3] = { (const uint8_t*)"VMess Header AEAD Nonce_Length", auth_id, conn_nonce };
+    const size_t   li_l[3] = { 30, 16, 8 };
+    const uint8_t* hk_p[3] = { (const uint8_t*)"VMess Header AEAD Key", auth_id, conn_nonce };
+    const size_t   hk_l[3] = { 21, 16, 8 };
+    const uint8_t* hi_p[3] = { (const uint8_t*)"VMess Header AEAD Nonce", auth_id, conn_nonce };
+    const size_t   hi_l[3] = { 23, 16, 8 };
+    vmess_kdf_eval(3, lk_p, lk_l, cmd_key, 16, len_key32);
+    vmess_kdf_eval(3, li_p, li_l, cmd_key, 16, len_iv32);
+    vmess_kdf_eval(3, hk_p, hk_l, cmd_key, 16, hdr_key32);
+    vmess_kdf_eval(3, hi_p, hi_l, cmd_key, 16, hdr_iv32);
+
+    uint8_t len_pt[2];
+    write_be16(len_pt, (uint16_t)plain_len);
+    uint8_t len_enc[2 + VMESS_AEAD_TAG_SIZE];
+    size_t len_enc_n = 0;
+    if (vmess_aead_encrypt_aad(EVP_aes_128_gcm(), len_key32, len_iv32, 12,
+                               auth_id, 16, len_pt, 2, len_enc, &len_enc_n) != 0) {
+        return -1;
+    }
+
+    uint8_t hdr_enc[512 + VMESS_AEAD_TAG_SIZE];
+    size_t hdr_enc_n = 0;
+    if (vmess_aead_encrypt_aad(EVP_aes_128_gcm(), hdr_key32, hdr_iv32, 12,
+                               auth_id, 16, plain, plain_len, hdr_enc, &hdr_enc_n) != 0) {
+        return -1;
+    }
+
+    size_t total = 16 + len_enc_n + 8 + hdr_enc_n;
+    uint8_t* wire = (uint8_t*)malloc(total);
+    if (!wire) return -1;
+    size_t pos = 0;
+    memcpy(wire + pos, auth_id, 16); pos += 16;
+    memcpy(wire + pos, len_enc, len_enc_n); pos += len_enc_n;
+    memcpy(wire + pos, conn_nonce, 8); pos += 8;
+    memcpy(wire + pos, hdr_enc, hdr_enc_n); pos += hdr_enc_n;
+    *out = wire;
+    *out_len = total;
+    return 0;
+}
+
+static int vmess_expect_aead_response(RemoteStream* stream, const VMessSession* session) {
+    uint8_t rk_len[32], ri_len[32], rk_hdr[32], ri_hdr[32];
+    const uint8_t* p1[1] = { (const uint8_t*)"AEAD Resp Header Len Key" };
+    const size_t   l1[1] = { 24 };
+    const uint8_t* p2[1] = { (const uint8_t*)"AEAD Resp Header Len IV" };
+    const size_t   l2[1] = { 23 };
+    const uint8_t* p3[1] = { (const uint8_t*)"AEAD Resp Header Key" };
+    const size_t   l3[1] = { 20 };
+    const uint8_t* p4[1] = { (const uint8_t*)"AEAD Resp Header IV" };
+    const size_t   l4[1] = { 19 };
+    vmess_kdf_eval(1, p1, l1, session->response_body_key, 16, rk_len);
+    vmess_kdf_eval(1, p2, l2, session->response_body_iv, 16, ri_len);
+    vmess_kdf_eval(1, p3, l3, session->response_body_key, 16, rk_hdr);
+    vmess_kdf_eval(1, p4, l4, session->response_body_iv, 16, ri_hdr);
+
+    uint8_t enc_len[2 + VMESS_AEAD_TAG_SIZE], dec_len[2];
+    size_t dec_len_n = 0;
+    if (remote_stream_recv_exact(stream, enc_len, sizeof(enc_len)) != 0 ||
+        vmess_aead_decrypt_aad(EVP_aes_128_gcm(), rk_len, ri_len, 12, NULL, 0,
+                               enc_len, sizeof(enc_len), dec_len, &dec_len_n) != 0 ||
+        dec_len_n != 2) {
+        return -1;
+    }
+
+    uint16_t hdr_len = (uint16_t)(((uint16_t)dec_len[0] << 8) | dec_len[1]);
+    if (hdr_len < 4 || hdr_len > 512) return -1;
+
+    uint8_t enc_hdr[512 + VMESS_AEAD_TAG_SIZE], dec_hdr[512];
+    size_t dec_hdr_n = 0;
+    if (remote_stream_recv_exact(stream, enc_hdr, (size_t)hdr_len + VMESS_AEAD_TAG_SIZE) != 0 ||
+        vmess_aead_decrypt_aad(EVP_aes_128_gcm(), rk_hdr, ri_hdr, 12, NULL, 0,
+                               enc_hdr, (size_t)hdr_len + VMESS_AEAD_TAG_SIZE, dec_hdr, &dec_hdr_n) != 0 ||
+        dec_hdr_n < 4) {
+        return -1;
+    }
+    return dec_hdr[0] == session->response_header ? 0 : -1;
 }
 
 static int vmess_build_legacy_header(const EndpointConfig* endpoint, const ProxySession* proxy_session, const VMessSession* session,
@@ -575,7 +820,9 @@ int proxy_vmess_client(SOCKET client_socket, const EndpointConfig* endpoint, con
     }
 
     if (vmess_init_session(endpoint, &vmess_session) != 0 ||
-        vmess_build_legacy_header(endpoint, session, &vmess_session, &header, &header_len) != 0) {
+        (vmess_session.is_aead
+            ? vmess_build_aead_header(endpoint, session, &vmess_session, &header, &header_len)
+            : vmess_build_legacy_header(endpoint, session, &vmess_session, &header, &header_len)) != 0) {
         free(header);
         return report_vmess_failure(client_socket, session);
     }
@@ -640,13 +887,17 @@ int proxy_vmess_client(SOCKET client_socket, const EndpointConfig* endpoint, con
             if (vmess_send_buffer(&remote_stream, &vmess_session, buffer, (size_t)received) != 0) {
                 break;
             }
+            clash_runtime_add_traffic((uint64_t)received, 0);
         }
 
         if (remote_ready) {
             size_t plain_len = 0;
 
             if (!response_ready) {
-                if (vmess_expect_legacy_response(&remote_stream, &vmess_session) != 0) {
+                int rrc = vmess_session.is_aead
+                        ? vmess_expect_aead_response(&remote_stream, &vmess_session)
+                        : vmess_expect_legacy_response(&remote_stream, &vmess_session);
+                if (rrc != 0) {
                     break;
                 }
                 response_ready = 1;
@@ -666,6 +917,7 @@ int proxy_vmess_client(SOCKET client_socket, const EndpointConfig* endpoint, con
             if (send_all_socket(client_socket, buffer, plain_len) != 0) {
                 break;
             }
+            clash_runtime_add_traffic(0, plain_len);
         }
     }
 

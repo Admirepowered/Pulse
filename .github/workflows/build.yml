@@ -163,6 +163,7 @@ jobs:
           read -r _ VERSION _ COUNT _ SERVICE_NUMBER < <(make version)
           echo "Cross-building Pulse VERSION=$VERSION COUNT=$COUNT SERVICE_NUMBER=$SERVICE_NUMBER ARCH=${{ matrix.arch }}"
           docker run --rm \
+            --entrypoint bash \
             --user "$(id -u):$(id -g)" \
             -e HOME=/tmp \
             -e GOCACHE=/tmp/gocache \
@@ -174,7 +175,7 @@ jobs:
             -v "$PWD:/workspace" \
             -w /workspace \
             ghcr.io/goreleaser/goreleaser-cross:v1.26 \
-            bash scripts/build-macos-cross.sh
+            scripts/build-macos-cross.sh
           png2icns build/bin/Pulse.app/Contents/Resources/iconfile.icns build/appicon.png
 
       - name: Build Wails App

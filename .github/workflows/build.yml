@@ -176,13 +176,7 @@ jobs:
             -w /workspace \
             ghcr.io/goreleaser/goreleaser-cross:v1.26 \
             scripts/build-macos-cross.sh
-          python3 -c '
-import struct, pathlib
-png = pathlib.Path("build/appicon.png").read_bytes()
-chunk = b"ic10" + struct.pack(">I", 8 + len(png)) + png
-icns = b"icns" + struct.pack(">I", 8 + len(chunk)) + chunk
-pathlib.Path("build/bin/Pulse.app/Contents/Resources/iconfile.icns").write_bytes(icns)
-'
+          python3 -c 'import struct, pathlib; png = pathlib.Path("build/appicon.png").read_bytes(); chunk = b"ic10" + struct.pack(">I", 8 + len(png)) + png; pathlib.Path("build/bin/Pulse.app/Contents/Resources/iconfile.icns").write_bytes(b"icns" + struct.pack(">I", 8 + len(chunk)) + chunk)'
 
       - name: Build Wails App
         if: matrix.kind == 'windows'

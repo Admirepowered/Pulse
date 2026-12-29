@@ -28,7 +28,32 @@ export GOOS=darwin
 export GOARCH="$ARCH"
 export MACOSX_DEPLOYMENT_TARGET="$MIN_MACOS"
 export CGO_CFLAGS="-mmacosx-version-min=${MIN_MACOS}"
-export CGO_LDFLAGS="-mmacosx-version-min=${MIN_MACOS}"
+
+# Locate compiler-rt for @available (__isPlatformVersionAtLeast), or build a
+# Foundation-backed Objective-C implementation when osxcross lacks libclang_rt.osx.a.
+EXTRA_LDFLAGS="-framework UniformTypeIdentifiers"
+CLANG_RT_OSX="$(find /usr -name 'libclang_rt.osx.a' 2>/dev/null | head -n 1 || true)"
+if [ -n "$CLANG_RT_OSX" ]; then
+  echo "Using compiler-rt: $CLANG_RT_OSX"
+  EXTRA_LDFLAGS="${EXTRA_LDFLAGS} ${CLANG_RT_OSX}"
+else
+  echo "libclang_rt.osx.a not found; building Foundation __isPlatformVersionAtLeast shim"
+  cat > /tmp/platform_avail.m <<'OBJC'
+#import <Foundation/Foundation.h>
+#include <stdint.h>
+
+int32_t __isPlatformVersionAtLeast(uint32_t Platform, uint32_t Major, uint32_t Minor, uint32_t Subminor) {
+    (void)Platform;
+    NSOperatingSystemVersion ver = { (NSInteger)Major, (NSInteger)Minor, (NSInteger)Subminor };
+    return [[NSProcessInfo processInfo] isOperatingSystemAtLeastVersion:ver] ? 1 : 0;
+}
+OBJC
+  "$CC" -c -x objective-c -fobjc-arc "-mmacosx-version-min=${MIN_MACOS}" /tmp/platform_avail.m -o /tmp/platform_avail.o
+  EXTRA_LDFLAGS="${EXTRA_LDFLAGS} /tmp/platform_avail.o"
+fi
+
+export CGO_LDFLAGS="-mmacosx-version-min=${MIN_MACOS} ${EXTRA_LDFLAGS}"
+export CGO_LDFLAGS_ALLOW='.*'
 
 echo "=== Cross-compiling Pulse for darwin/${ARCH} ==="
 go version

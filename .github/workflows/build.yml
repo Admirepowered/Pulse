@@ -88,7 +88,7 @@ jobs:
         if: matrix.kind == 'macos-cross'
         run: |
           sudo apt-get update
-          sudo apt-get install -y p7zip-full icnsutils file
+          sudo apt-get install -y p7zip-full file
 
       - name: Install Wails
         if: matrix.kind != 'macos-cross'
@@ -176,7 +176,13 @@ jobs:
             -w /workspace \
             ghcr.io/goreleaser/goreleaser-cross:v1.26 \
             scripts/build-macos-cross.sh
-          png2icns build/bin/Pulse.app/Contents/Resources/iconfile.icns build/appicon.png
+          python3 -c '
+import struct, pathlib
+png = pathlib.Path("build/appicon.png").read_bytes()
+chunk = b"ic10" + struct.pack(">I", 8 + len(png)) + png
+icns = b"icns" + struct.pack(">I", 8 + len(chunk)) + chunk
+pathlib.Path("build/bin/Pulse.app/Contents/Resources/iconfile.icns").write_bytes(icns)
+'
 
       - name: Build Wails App
         if: matrix.kind == 'windows'

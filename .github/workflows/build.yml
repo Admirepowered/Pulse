@@ -259,10 +259,16 @@ jobs:
                 mkdir -p "$app_dir/Contents/Resources"
                 cp build/bin/Country.mmdb build/bin/GeoSite.dat build/bin/geoip.metadb "$app_dir/Contents/Resources/"
                 if [ "${{ matrix.kind }}" = "macos-cross" ]; then
-                  curl -fL --retry 3 --retry-delay 2 -o /tmp/apple-codesign.tar.gz \
+                  rcodesign_dir="$(mktemp -d)"
+                  trap 'rm -rf "$rcodesign_dir"' EXIT
+                  curl -fL --retry 3 --retry-delay 2 -o "$rcodesign_dir/apple-codesign.tar.gz" \
                     https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz
-                  tar -xzf /tmp/apple-codesign.tar.gz -C /tmp
-                  rcodesign_bin="$(find /tmp -maxdepth 3 -name rcodesign -type f | head -n 1)"
+                  tar -xzf "$rcodesign_dir/apple-codesign.tar.gz" -C "$rcodesign_dir"
+                  rcodesign_bin="$(find "$rcodesign_dir" -maxdepth 3 -name rcodesign -type f -print -quit)"
+                  if [ -z "$rcodesign_bin" ]; then
+                    echo "rcodesign not found in downloaded archive" >&2
+                    exit 1
+                  fi
                   chmod +x "$rcodesign_bin"
                   "$rcodesign_bin" sign "$app_dir"
                 fi

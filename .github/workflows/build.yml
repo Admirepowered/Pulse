@@ -48,10 +48,11 @@ jobs:
             webkit_package: libwebkit2gtk-4.1-dev
             kind: linux
           - name: macOS ARM64
-            os: macos-15
+            os: ubuntu-latest
             target: build-macos-arm64
             print: print-macos-arm64-artifact
-            kind: macos
+            arch: arm64
+            kind: macos-cross
 
     steps:
       - name: Checkout
@@ -72,7 +73,7 @@ jobs:
           node-version: 24
 
       - name: Install Linux Dependencies
-        if: runner.os == 'Linux'
+        if: matrix.kind == 'linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -83,7 +84,14 @@ jobs:
             libayatana-appindicator3-dev \
             librsvg2-dev
 
+      - name: Install macOS Cross Dependencies
+        if: matrix.kind == 'macos-cross'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y p7zip-full icnsutils file
+
       - name: Install Wails
+        if: matrix.kind != 'macos-cross'
         shell: bash
         run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.12.0
 
@@ -115,7 +123,7 @@ jobs:
         run: npm audit --audit-level=moderate
 
       - name: Build Frontend For Tests
-        if: runner.os == 'Windows'
+        if: matrix.kind == 'windows' || matrix.kind == 'macos-cross'
         working-directory: frontend
         run: npm run build
 
@@ -143,9 +151,31 @@ jobs:
           echo "service_embedded=$(make print-windows-service-embedded-artifact)" >> "$GITHUB_OUTPUT"
 
       - name: Build Wails App
-        if: runner.os != 'Linux' && matrix.kind != 'windows'
+        if: matrix.kind == 'macos'
         shell: bash
         run: make ${{ matrix.target }}
+
+      - name: Cross-Compile macOS App (osxcross)
+        if: matrix.kind == 'macos-cross'
+        shell: bash
+        run: |
+          set -euo pipefail
+          read -r _ VERSION _ COUNT _ SERVICE_NUMBER < <(make version)
+          echo "Cross-building Pulse VERSION=$VERSION COUNT=$COUNT SERVICE_NUMBER=$SERVICE_NUMBER ARCH=${{ matrix.arch }}"
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e GOCACHE=/tmp/gocache \
+            -e GOMODCACHE=/tmp/gomodcache \
+            -e ARCH="${{ matrix.arch }}" \
+            -e VERSION="$VERSION" \
+            -e COUNT="$COUNT" \
+            -e SERVICE_NUMBER="$SERVICE_NUMBER" \
+            -v "$PWD:/workspace" \
+            -w /workspace \
+            ghcr.io/goreleaser/goreleaser-cross:v1.26 \
+            bash scripts/build-macos-cross.sh
+          png2icns build/bin/Pulse.app/Contents/Resources/iconfile.icns build/appicon.png
 
       - name: Build Wails App
         if: matrix.kind == 'windows'
@@ -163,7 +193,7 @@ jobs:
           make build-windows-service-mihomo
 
       - name: Build Wails App
-        if: runner.os == 'Linux'
+        if: matrix.kind == 'linux'
         shell: bash
         run: xvfb-run -a make ${{ matrix.target }}
 
@@ -220,13 +250,21 @@ jobs:
               chmod +x "build/bin/$name"
               tar -C build/bin -czf "release/$name.tar.gz" "$name" Country.mmdb GeoSite.dat geoip.metadb
               ;;
-            macos)
+            macos|macos-cross)
               name="${{ steps.artifact.outputs.name }}"
               sevenzip="$(find_7z)"
               app_dir="$(find build/bin -maxdepth 1 -name '*.app' -type d | head -n 1)"
               if [ -n "$app_dir" ]; then
                 mkdir -p "$app_dir/Contents/Resources"
                 cp build/bin/Country.mmdb build/bin/GeoSite.dat build/bin/geoip.metadb "$app_dir/Contents/Resources/"
+                if [ "${{ matrix.kind }}" = "macos-cross" ]; then
+                  curl -fL --retry 3 --retry-delay 2 -o /tmp/apple-codesign.tar.gz \
+                    https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz
+                  tar -xzf /tmp/apple-codesign.tar.gz -C /tmp
+                  rcodesign_bin="$(find /tmp -maxdepth 3 -name rcodesign -type f | head -n 1)"
+                  chmod +x "$rcodesign_bin"
+                  "$rcodesign_bin" sign "$app_dir"
+                fi
                 (cd build/bin && "$sevenzip" a -tzip "../../release/$name.zip" "$(basename "$app_dir")" Country.mmdb GeoSite.dat geoip.metadb)
               else
                 (cd build/bin && "$sevenzip" a -tzip "../../release/$name.zip" "$name" Country.mmdb GeoSite.dat geoip.metadb)

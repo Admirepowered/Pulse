@@ -42,6 +42,7 @@ else
 #import <Foundation/Foundation.h>
 #include <stdint.h>
 
+__attribute__((weak))
 int32_t __isPlatformVersionAtLeast(uint32_t Platform, uint32_t Major, uint32_t Minor, uint32_t Subminor) {
     (void)Platform;
     NSOperatingSystemVersion ver = { (NSInteger)Major, (NSInteger)Minor, (NSInteger)Subminor };
@@ -49,7 +50,13 @@ int32_t __isPlatformVersionAtLeast(uint32_t Platform, uint32_t Major, uint32_t M
 }
 OBJC
   "$CC" -c -x objective-c -fobjc-arc "-mmacosx-version-min=${MIN_MACOS}" /tmp/platform_avail.m -o /tmp/platform_avail.o
-  EXTRA_LDFLAGS="${EXTRA_LDFLAGS} /tmp/platform_avail.o"
+  AR_BIN="$(find /usr/local/osxcross/bin -name '*-ar' 2>/dev/null | head -n 1 || true)"
+  if [ -z "$AR_BIN" ]; then
+    AR_BIN="$(command -v llvm-ar || command -v ar)"
+  fi
+  rm -f /tmp/libplatform_avail.a
+  "$AR_BIN" rcs /tmp/libplatform_avail.a /tmp/platform_avail.o
+  EXTRA_LDFLAGS="${EXTRA_LDFLAGS} -L/tmp -lplatform_avail"
 fi
 
 export CGO_LDFLAGS="-mmacosx-version-min=${MIN_MACOS} ${EXTRA_LDFLAGS}"

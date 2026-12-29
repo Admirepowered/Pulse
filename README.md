@@ -1,6 +1,6 @@
 # Pulse C 2.0 (100% Pure-C Clash Core + TUN + Native CUI Desktop Client)
 
-`c-cui` 分支使用纯 **C11** 完整重写 Clash 代理核心与 **TUN 虚拟网卡协议栈**，并集成零依赖原生跨平台 UI 库 [CUI](https://github.com/yappologistic/CUI)（`third_party/cui`），将 Pulse 全部桌面功能完整移植到单进程、无 WebView/Electron 的原生应用中（仅 ~1.4 MB，运行时内存 ~42 MB）。
+`c-cui` 分支使用纯 **C11** 完整重写 Clash 代理核心与 **TUN 虚拟网卡协议栈**，并直接内置零依赖原生跨平台 UI 库 [CUI](https://github.com/yappologistic/CUI)（`third_party/cui`，无需子模块），将 Pulse 全部桌面功能完整移植到单进程、无 WebView/Electron 的原生应用中（仅 ~1.5 MB，运行时内存 ~42 MB）。
 
 **架构亮点：UI 与代理内核同进程运行，默认完全无需控制端口！** 界面所有操作（切换节点、模式切换、实时测速、流量曲线、活动/已关闭连接、实时日志流、TUN 启停、热重载）均直接通过内存指针与互斥锁调用纯 C 内核 API，零 HTTP 开销、零端口冲突（如确需外接面板，仍可在「设置」中按需开启可选 HTTP 控制端）。
 
@@ -42,7 +42,7 @@
 ## 构建与运行
 
 ```bash
-git clone --recurse-submodules -b c-cui <repo-url>
+git clone -b c-cui <repo-url>
 
 # Windows (MSYS2 MinGW64 + CMake + Ninja)
 cmake -S . -B build-windows -G Ninja -DCMAKE_BUILD_TYPE=Release

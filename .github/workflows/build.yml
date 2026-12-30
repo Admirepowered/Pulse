@@ -78,29 +78,54 @@ jobs:
             bin/vless_proxy
 
   build-macos:
-    runs-on: macos-latest
+    name: Build macOS ARM64 (Linux Cross-Compile)
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Build Dependencies
-        run: |
-          brew install cmake ninja pkg-config openssl@3
+      - name: Cache macOS Cross Dependencies (OpenSSL + nghttp3)
+        uses: actions/cache@v4
+        with:
+          path: .cross-deps/darwin-arm64
+          key: pulse-c-cui-darwin-arm64-deps-openssl-3.4.1-nghttp3-1.8.0
 
-      - name: Configure, Build & Test (macOS)
-        env:
-          PKG_CONFIG_PATH: /opt/homebrew/opt/openssl@3/lib/pkgconfig:/usr/local/opt/openssl@3/lib/pkgconfig
+      - name: Cross-Compile macOS ARM64 via osxcross (Linux)
+        shell: bash
         run: |
-          cmake -S . -B build-macos -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
-          cmake --build build-macos
-          ctest --test-dir build-macos --output-on-failure
+          set -euo pipefail
+          chmod +x scripts/build-macos-cross.sh
+          docker run --rm \
+            --entrypoint bash \
+            -e ARCH=arm64 \
+            -v "$PWD:/workspace" \
+            -w /workspace \
+            ghcr.io/goreleaser/goreleaser-cross:v1.26 \
+            scripts/build-macos-cross.sh
+          sudo chown -R "$(id -u):$(id -g)" bin .cross-deps
 
-      - name: Upload macOS Artifact
+      - name: Ad-hoc Sign macOS Binaries (rcodesign)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rcodesign_dir="$(mktemp -d)"
+          trap 'rm -rf "$rcodesign_dir"' EXIT
+          curl -fL --retry 3 --retry-delay 2 -o "$rcodesign_dir/apple-codesign.tar.gz" \
+            https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz
+          tar -xzf "$rcodesign_dir/apple-codesign.tar.gz" -C "$rcodesign_dir"
+          rcodesign_bin="$(find "$rcodesign_dir" -maxdepth 3 -name rcodesign -type f -print -quit)"
+          chmod +x "$rcodesign_bin"
+          "$rcodesign_bin" sign bin/PulseC.app
+          "$rcodesign_bin" sign bin/pulse_cui
+          "$rcodesign_bin" sign bin/pulse_clash
+          "$rcodesign_bin" sign bin/vless_proxy
+
+      - name: Upload macOS ARM64 Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: pulse-c-cui-macos
+          name: pulse-c-cui-macos-arm64
           path: |
+            bin/PulseC.app
             bin/pulse_cui
             bin/pulse_clash
             bin/vless_proxy

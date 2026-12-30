@@ -461,40 +461,60 @@ static void parse_sub_userinfo(const char* hdr, uint64_t* up, uint64_t* down, ui
     }
 }
 
+static void set_socket_io_timeout(SOCKET fd, int timeout_ms) {
+    if (fd == INVALID_SOCKET || timeout_ms <= 0) return;
+#if PLATFORM_IS_WINDOWS
+    DWORD tv = (DWORD)timeout_ms;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof(tv));
+#else
+    struct timeval tv;
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+}
+
 static char* fetch_subscription_http(const char* url, bool use_proxy, const char* proxy_host, int proxy_port,
                                      size_t* out_len, uint64_t* up, uint64_t* down, uint64_t* total, int64_t* expire,
                                      char* err_buf, size_t err_size) {
     char cur_url[1024];
     snprintf(cur_url, sizeof(cur_url), "%s", url);
 
-    for (int hop = 0; hop < 5; ++hop) {
+    for (int hop = 0; hop < 6; ++hop) {
         bool is_https = false;
         char host[256], path[768];
         int port = 80;
         if (parse_url_full(cur_url, &is_https, host, sizeof(host), &port, path, sizeof(path)) != 0) {
-            if (err_buf) snprintf(err_buf, err_size, "invalid URL: %s", cur_url);
+            if (err_buf) snprintf(err_buf, err_size, "订阅 URL 格式无效: %s", cur_url);
             return NULL;
         }
 
         RemoteStream s;
         if (use_proxy && proxy_host && proxy_host[0] && proxy_port > 0) {
             if (remote_stream_connect(&s, proxy_host, proxy_port) != 0) {
-                if (err_buf) snprintf(err_buf, err_size, "proxy connect failed %s:%d", proxy_host, proxy_port);
+                if (err_buf) snprintf(err_buf, err_size, "无法连接本地代理 %s:%d（请先启动核心或关闭代理下载）", proxy_host, proxy_port);
                 return NULL;
             }
+            set_socket_io_timeout(s.socket_fd, 15000);
             if (is_https) {
                 char creq[512];
                 int clen = snprintf(creq, sizeof(creq), "CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n\r\n", host, port, host, port);
                 if (remote_stream_send(&s, (const uint8_t*)creq, (size_t)clen) != 0) {
                     remote_stream_close(&s);
-                    if (err_buf) snprintf(err_buf, err_size, "proxy CONNECT send failed");
+                    if (err_buf) snprintf(err_buf, err_size, "代理 CONNECT 请求发送失败");
                     return NULL;
                 }
                 char cresp[1024];
                 size_t cl = 0;
                 while (cl + 1 < sizeof(cresp)) {
                     uint8_t ch = 0;
-                    if (remote_stream_recv_exact(&s, &ch, 1) != 0) { remote_stream_close(&s); return NULL; }
+                    if (remote_stream_recv_exact(&s, &ch, 1) != 0) {
+                        remote_stream_close(&s);
+                        if (err_buf) snprintf(err_buf, err_size, "代理 CONNECT 响应超时");
+                        return NULL;
+                    }
                     cresp[cl++] = (char)ch;
                     cresp[cl] = '\0';
                     if (cl >= 4 && memcmp(cresp + cl - 4, "\r\n\r\n", 4) == 0) break;
@@ -503,23 +523,24 @@ static char* fetch_subscription_http(const char* url, bool use_proxy, const char
                 sscanf(cresp, "HTTP/%*s %d", &code);
                 if (code < 200 || code >= 300) {
                     remote_stream_close(&s);
-                    if (err_buf) snprintf(err_buf, err_size, "proxy CONNECT returned %d", code);
+                    if (err_buf) snprintf(err_buf, err_size, "代理 CONNECT 返回 HTTP %d", code);
                     return NULL;
                 }
                 if (remote_stream_enable_tls(&s, host, 1) != 0) {
                     remote_stream_close(&s);
-                    if (err_buf) snprintf(err_buf, err_size, "TLS handshake failed");
+                    if (err_buf) snprintf(err_buf, err_size, "TLS 握手失败 (%s)", host);
                     return NULL;
                 }
             }
         } else {
             if (remote_stream_connect(&s, host, port) != 0) {
-                if (err_buf) snprintf(err_buf, err_size, "connect failed %s:%d", host, port);
+                if (err_buf) snprintf(err_buf, err_size, "连接服务器失败 %s:%d（可尝试开启代理下载）", host, port);
                 return NULL;
             }
+            set_socket_io_timeout(s.socket_fd, 15000);
             if (is_https && remote_stream_enable_tls(&s, host, 1) != 0) {
                 remote_stream_close(&s);
-                if (err_buf) snprintf(err_buf, err_size, "TLS handshake failed");
+                if (err_buf) snprintf(err_buf, err_size, "TLS 握手失败 (%s)", host);
                 return NULL;
             }
         }
@@ -537,7 +558,7 @@ static char* fetch_subscription_http(const char* url, bool use_proxy, const char
         }
         if (remote_stream_send(&s, (const uint8_t*)req, (size_t)rlen) != 0) {
             remote_stream_close(&s);
-            if (err_buf) snprintf(err_buf, err_size, "request send failed");
+            if (err_buf) snprintf(err_buf, err_size, "HTTP 请求发送失败");
             return NULL;
         }
 
@@ -545,6 +566,13 @@ static char* fetch_subscription_http(const char* url, bool use_proxy, const char
         size_t len = 0;
         char* raw = (char*)malloc(cap);
         if (!raw) { remote_stream_close(&s); return NULL; }
+
+        bool headers_parsed = false;
+        size_t body_offset = 0;
+        int64_t content_length = -1;
+        bool is_chunked_hdr = false;
+        int status = 0;
+
         for (;;) {
             if (len + 4096 >= cap) {
                 if (cap > 16 * 1024 * 1024) break;
@@ -556,6 +584,47 @@ static char* fetch_subscription_http(const char* url, bool use_proxy, const char
             int r = remote_stream_recv(&s, (uint8_t*)raw + len, 4096);
             if (r <= 0) break;
             len += (size_t)r;
+            raw[len] = '\0';
+
+            if (!headers_parsed) {
+                char* hend_probe = strstr(raw, "\r\n\r\n");
+                if (hend_probe) {
+                    headers_parsed = true;
+                    body_offset = (size_t)(hend_probe - raw) + 4;
+                    sscanf(raw, "HTTP/%*s %d", &status);
+                    const char* hl = strstr(raw, "\r\n");
+                    while (hl && hl < hend_probe) {
+                        hl += 2;
+                        const char* nxt = strstr(hl, "\r\n");
+                        if (!nxt || nxt > hend_probe) break;
+                        size_t llen = (size_t)(nxt - hl);
+                        if (llen > 15 && strncasecmp(hl, "Content-Length:", 15) == 0) {
+                            content_length = (int64_t)strtoll(hl + 15, NULL, 10);
+                        } else if (llen > 18 && strncasecmp(hl, "Transfer-Encoding:", 18) == 0) {
+                            const char* ch = strstr(hl, "chunked");
+                            if (ch && ch < nxt) is_chunked_hdr = true;
+                        }
+                        hl = nxt;
+                    }
+                    /* 3xx redirects with empty body don't need to wait for server TCP close */
+                    if ((status == 301 || status == 302 || status == 307 || status == 308) && content_length <= 0 && !is_chunked_hdr) {
+                        break;
+                    }
+                }
+            }
+
+            if (headers_parsed) {
+                size_t got_body = len - body_offset;
+                if (content_length >= 0 && got_body >= (size_t)content_length) {
+                    break;
+                }
+                if (is_chunked_hdr && got_body >= 5) {
+                    if ((got_body >= 7 && memcmp(raw + len - 7, "\r\n0\r\n\r\n", 7) == 0) ||
+                        (got_body == 5 && memcmp(raw + body_offset, "0\r\n\r\n", 5) == 0)) {
+                        break;
+                    }
+                }
+            }
         }
         raw[len] = '\0';
         remote_stream_close(&s);
@@ -563,10 +632,10 @@ static char* fetch_subscription_http(const char* url, bool use_proxy, const char
         char* hend = strstr(raw, "\r\n\r\n");
         if (!hend) {
             free(raw);
-            if (err_buf) snprintf(err_buf, err_size, "invalid HTTP response");
+            if (err_buf) snprintf(err_buf, err_size, "服务器响应超时或格式无效");
             return NULL;
         }
-        int status = 0;
+        status = 0;
         sscanf(raw, "HTTP/%*s %d", &status);
 
         /* Parse Location & Subscription-Userinfo & Transfer-Encoding */
@@ -591,21 +660,36 @@ static char* fetch_subscription_http(const char* url, bool use_proxy, const char
                 if (vl >= sizeof(ubuf)) vl = sizeof(ubuf) - 1;
                 memcpy(ubuf, hl + 22, vl);
                 ubuf[vl] = '\0';
-                parse_sub_userinfo(ubuf, up, down, total, expire);
+                if (up && down && total && expire) {
+                    parse_sub_userinfo(ubuf, up, down, total, expire);
+                }
             } else if (llen > 18 && strncasecmp(hl, "Transfer-Encoding:", 18) == 0) {
-                if (strstr(hl, "chunked") && strstr(hl, "chunked") < nxt) chunked = true;
+                const char* ch = strstr(hl, "chunked");
+                if (ch && ch < nxt) chunked = true;
             }
             hl = nxt;
         }
 
         if ((status == 301 || status == 302 || status == 307 || status == 308) && location[0]) {
-            snprintf(cur_url, sizeof(cur_url), "%s", location);
+            if (strncmp(location, "http://", 7) == 0 || strncmp(location, "https://", 8) == 0) {
+                snprintf(cur_url, sizeof(cur_url), "%s", location);
+            } else if (strncmp(location, "//", 2) == 0) {
+                snprintf(cur_url, sizeof(cur_url), "%s:%s", is_https ? "https" : "http", location);
+            } else if (location[0] == '/') {
+                if ((is_https && port == 443) || (!is_https && port == 80)) {
+                    snprintf(cur_url, sizeof(cur_url), "%s://%s%s", is_https ? "https" : "http", host, location);
+                } else {
+                    snprintf(cur_url, sizeof(cur_url), "%s://%s:%d%s", is_https ? "https" : "http", host, port, location);
+                }
+            } else {
+                snprintf(cur_url, sizeof(cur_url), "%s", location);
+            }
             free(raw);
             continue;
         }
         if (status < 200 || status >= 300) {
             free(raw);
-            if (err_buf) snprintf(err_buf, err_size, "HTTP status %d", status);
+            if (err_buf) snprintf(err_buf, err_size, "订阅服务器返回 HTTP %d", status);
             return NULL;
         }
 
@@ -619,7 +703,7 @@ static char* fetch_subscription_http(const char* url, bool use_proxy, const char
             const char* p = bstart;
             const char* end = bstart + blen;
             while (p < end) {
-                char* crlf = strstr(p, "\r\n");
+                const char* crlf = strstr(p, "\r\n");
                 if (!crlf) break;
                 size_t csz = (size_t)strtoull(p, NULL, 16);
                 p = crlf + 2;
@@ -636,38 +720,62 @@ static char* fetch_subscription_http(const char* url, bool use_proxy, const char
             body[blen] = '\0';
             *out_len = blen;
         }
+
+        /* Strip UTF-8 BOM if present */
+        if (*out_len >= 3 && (unsigned char)body[0] == 0xEF &&
+            (unsigned char)body[1] == 0xBB && (unsigned char)body[2] == 0xBF) {
+            memmove(body, body + 3, *out_len - 2);
+            *out_len -= 3;
+        }
+
         free(raw);
         return body;
     }
 
-    if (err_buf) snprintf(err_buf, err_size, "too many redirects");
+    if (err_buf) snprintf(err_buf, err_size, "重定向次数过多");
     return NULL;
 }
 
-int clash_store_import_url(ClashAppStore* store, const char* url, const char* display_name,
-                           bool use_proxy, const char* proxy_host, int proxy_port,
-                           char* err_buf, size_t err_size) {
-    if (!store || !url || !url[0]) {
-        if (err_buf) snprintf(err_buf, err_size, "subscription URL is empty");
+void clash_sub_download_free(ClashSubDownload* dl) {
+    if (!dl) return;
+    free(dl->body);
+    memset(dl, 0, sizeof(*dl));
+}
+
+int clash_http_fetch_subscription(const char* url, bool use_proxy, const char* proxy_host, int proxy_port,
+                                  ClashSubDownload* out, char* err_buf, size_t err_size) {
+    if (!url || !url[0] || !out) {
+        if (err_buf) snprintf(err_buf, err_size, "订阅链接不能为空");
         return -1;
     }
-    size_t blen = 0;
-    uint64_t up = 0, dn = 0, tot = 0;
-    int64_t exp = 0;
+    memset(out, 0, sizeof(*out));
     char* body = fetch_subscription_http(url, use_proxy, proxy_host, proxy_port,
-                                         &blen, &up, &dn, &tot, &exp, err_buf, err_size);
-    if (!body || blen == 0) {
+                                         &out->body_len, &out->upload, &out->download,
+                                         &out->total, &out->expire, err_buf, err_size);
+    if (!body || out->body_len == 0) {
         free(body);
+        if (err_buf && !err_buf[0]) snprintf(err_buf, err_size, "订阅内容为空");
         return -1;
     }
 
+    /* Validate Clash YAML right on the worker thread so UI stays responsive */
     ClashConfig* test_cfg = clash_config_create();
     int rc = clash_config_load_yaml_string(test_cfg, body, err_buf, err_size);
     int pcount = test_cfg ? test_cfg->proxy_count : 0;
     clash_config_destroy(test_cfg);
     if (rc != 0 || pcount == 0) {
         free(body);
-        if (err_buf && !err_buf[0]) snprintf(err_buf, err_size, "subscription does not contain valid Clash YAML proxies");
+        if (err_buf && !err_buf[0]) snprintf(err_buf, err_size, "下载内容不是有效的 Clash YAML 订阅（未解析到代理节点）");
+        return -1;
+    }
+    out->body = body;
+    return 0;
+}
+
+int clash_store_commit_downloaded_subscription(ClashAppStore* store, const char* url, const char* display_name,
+                                               const ClashSubDownload* dl, char* err_buf, size_t err_size) {
+    if (!store || !url || !url[0] || !dl || !dl->body || dl->body_len == 0) {
+        if (err_buf) snprintf(err_buf, err_size, "无效的订阅数据");
         return -1;
     }
 
@@ -694,13 +802,11 @@ int clash_store_import_url(ClashAppStore* store, const char* url, const char* di
 
     FILE* f = fopen(dst_path, "wb");
     if (!f) {
-        free(body);
-        if (err_buf) snprintf(err_buf, err_size, "cannot write %s", dst_path);
+        if (err_buf) snprintf(err_buf, err_size, "无法写入文件 %s", dst_path);
         return -1;
     }
-    fwrite(body, 1, blen, f);
+    fwrite(dl->body, 1, dl->body_len, f);
     fclose(f);
-    free(body);
 
     ClashProfileItem* item = store_alloc_profile(store);
     if (!item) return -1;
@@ -709,19 +815,21 @@ int clash_store_import_url(ClashAppStore* store, const char* url, const char* di
     snprintf(item->url, sizeof(item->url), "%s", url);
     snprintf(item->file_path, sizeof(item->file_path), "%s", dst_path);
     item->updated_at = (int64_t)time(NULL);
-    item->sub_upload = up;
-    item->sub_download = dn;
-    item->sub_total = tot;
-    item->sub_expire = exp;
+    item->sub_upload = dl->upload;
+    item->sub_download = dl->download;
+    item->sub_total = dl->total;
+    item->sub_expire = dl->expire;
     snprintf(store->active_profile_id, sizeof(store->active_profile_id), "%s", item->id);
     clash_store_save(store);
     return 0;
 }
 
-int clash_store_update_profile(ClashAppStore* store, const char* profile_id,
-                               bool use_proxy, const char* proxy_host, int proxy_port,
-                               char* err_buf, size_t err_size) {
-    if (!store || !profile_id) return -1;
+int clash_store_commit_updated_profile(ClashAppStore* store, const char* profile_id,
+                                       const ClashSubDownload* dl, char* err_buf, size_t err_size) {
+    if (!store || !profile_id || !dl || !dl->body || dl->body_len == 0) {
+        if (err_buf) snprintf(err_buf, err_size, "无效的更新数据");
+        return -1;
+    }
     ClashProfileItem* item = NULL;
     for (int i = 0; i < store->profile_count; ++i) {
         if (strcmp(store->profiles[i].id, profile_id) == 0) {
@@ -729,30 +837,63 @@ int clash_store_update_profile(ClashAppStore* store, const char* profile_id,
             break;
         }
     }
-    if (!item || !item->url[0]) {
-        if (err_buf) snprintf(err_buf, err_size, "profile has no subscription URL");
+    if (!item) {
+        if (err_buf) snprintf(err_buf, err_size, "配置不存在");
         return -1;
     }
-    size_t blen = 0;
-    uint64_t up = item->sub_upload, dn = item->sub_download, tot = item->sub_total;
-    int64_t exp = item->sub_expire;
-    char* body = fetch_subscription_http(item->url, use_proxy, proxy_host, proxy_port,
-                                         &blen, &up, &dn, &tot, &exp, err_buf, err_size);
-    if (!body || blen == 0) { free(body); return -1; }
-
     FILE* f = fopen(item->file_path, "wb");
-    if (!f) { free(body); return -1; }
-    fwrite(body, 1, blen, f);
+    if (!f) {
+        if (err_buf) snprintf(err_buf, err_size, "无法写入配置 %s", item->file_path);
+        return -1;
+    }
+    fwrite(dl->body, 1, dl->body_len, f);
     fclose(f);
-    free(body);
 
     item->updated_at = (int64_t)time(NULL);
-    item->sub_upload = up;
-    item->sub_download = dn;
-    item->sub_total = tot;
-    item->sub_expire = exp;
+    if (dl->total > 0 || dl->upload > 0 || dl->download > 0 || dl->expire > 0) {
+        item->sub_upload = dl->upload;
+        item->sub_download = dl->download;
+        item->sub_total = dl->total;
+        item->sub_expire = dl->expire;
+    }
     clash_store_save(store);
     return 0;
+}
+
+int clash_store_import_url(ClashAppStore* store, const char* url, const char* display_name,
+                           bool use_proxy, const char* proxy_host, int proxy_port,
+                           char* err_buf, size_t err_size) {
+    ClashSubDownload dl;
+    if (clash_http_fetch_subscription(url, use_proxy, proxy_host, proxy_port, &dl, err_buf, err_size) != 0) {
+        return -1;
+    }
+    int rc = clash_store_commit_downloaded_subscription(store, url, display_name, &dl, err_buf, err_size);
+    clash_sub_download_free(&dl);
+    return rc;
+}
+
+int clash_store_update_profile(ClashAppStore* store, const char* profile_id,
+                               bool use_proxy, const char* proxy_host, int proxy_port,
+                               char* err_buf, size_t err_size) {
+    if (!store || !profile_id) return -1;
+    const ClashProfileItem* item = NULL;
+    for (int i = 0; i < store->profile_count; ++i) {
+        if (strcmp(store->profiles[i].id, profile_id) == 0) {
+            item = &store->profiles[i];
+            break;
+        }
+    }
+    if (!item || !item->url[0]) {
+        if (err_buf) snprintf(err_buf, err_size, "该配置没有关联订阅链接");
+        return -1;
+    }
+    ClashSubDownload dl;
+    if (clash_http_fetch_subscription(item->url, use_proxy, proxy_host, proxy_port, &dl, err_buf, err_size) != 0) {
+        return -1;
+    }
+    int rc = clash_store_commit_updated_profile(store, profile_id, &dl, err_buf, err_size);
+    clash_sub_download_free(&dl);
+    return rc;
 }
 
 int clash_store_delete_profile(ClashAppStore* store, const char* profile_id) {
@@ -1407,17 +1548,23 @@ int clash_geodata_download_mmdb(const char* dest_path, bool use_proxy, const cha
         char* data = fetch_subscription_http(urls[i], use_proxy, proxy_host, proxy_port,
                                              &len, NULL, NULL, NULL, NULL, err_buf, err_size);
         if (data && len > 100000) {
-            FILE* f = fopen(dest_path, "wb");
+            char tmp_path[CONFIG_PATH_LEN + 8];
+            snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", dest_path);
+            FILE* f = fopen(tmp_path, "wb");
             if (f) {
                 fwrite(data, 1, len, f);
                 fclose(f);
                 free(data);
-                /* Verify it's a valid MMDB */
+                /* Verify it's a valid MMDB before swapping into place */
                 mmdb* test = NULL;
-                if (mmdb_open(dest_path, &test) == 0) {
+                if (mmdb_open(tmp_path, &test) == 0) {
                     mmdb_close(test);
+                    remove(dest_path);
+                    rename(tmp_path, dest_path);
                     return 0;
                 }
+                remove(tmp_path);
+                continue;
             }
         }
         free(data);
@@ -1471,6 +1618,7 @@ static int webdav_request(const ClashAppStore* store, const char* method, bool u
             if (err_buf) snprintf(err_buf, err_size, "无法连接本地代理");
             return -1;
         }
+        set_socket_io_timeout(stream.socket_fd, 15000);
         char creq[512];
         int clen = snprintf(creq, sizeof(creq), "CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n\r\n", host, port, host, port);
         if (remote_stream_send(&stream, (const uint8_t*)creq, (size_t)clen) != 0) {
@@ -1489,6 +1637,7 @@ static int webdav_request(const ClashAppStore* store, const char* method, bool u
             if (err_buf) snprintf(err_buf, err_size, "无法连接 WebDAV 服务器 %s:%d", host, port);
             return -1;
         }
+        set_socket_io_timeout(stream.socket_fd, 15000);
     }
 
     if (is_https && remote_stream_enable_tls(&stream, host, 1) != 0) {

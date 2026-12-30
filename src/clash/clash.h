@@ -455,6 +455,24 @@ int clash_store_import_url(ClashAppStore* store, const char* url, const char* di
 int clash_store_update_profile(ClashAppStore* store, const char* profile_id,
                                bool use_proxy, const char* proxy_host, int proxy_port,
                                char* err_buf, size_t err_size);
+
+/* Thread-safe split subscription download (fetch on worker thread, commit on UI thread) */
+typedef struct {
+    char* body;
+    size_t body_len;
+    uint64_t upload;
+    uint64_t download;
+    uint64_t total;
+    int64_t expire;
+} ClashSubDownload;
+
+int clash_http_fetch_subscription(const char* url, bool use_proxy, const char* proxy_host, int proxy_port,
+                                  ClashSubDownload* out, char* err_buf, size_t err_size);
+void clash_sub_download_free(ClashSubDownload* dl);
+int clash_store_commit_downloaded_subscription(ClashAppStore* store, const char* url, const char* display_name,
+                                               const ClashSubDownload* dl, char* err_buf, size_t err_size);
+int clash_store_commit_updated_profile(ClashAppStore* store, const char* profile_id,
+                                       const ClashSubDownload* dl, char* err_buf, size_t err_size);
 int clash_store_rename_profile(ClashAppStore* store, const char* profile_id, const char* new_name);
 int clash_store_update_profile_url(ClashAppStore* store, const char* profile_id, const char* new_url);
 int clash_store_delete_profile(ClashAppStore* store, const char* profile_id);

@@ -51,6 +51,14 @@ typedef int SOCKET;
 #define SOCKET_ERROR (-1)
 #endif
 
+#ifndef SD_RECEIVE
+#define SD_RECEIVE SHUT_RD
+#endif
+
+#ifndef SD_SEND
+#define SD_SEND SHUT_WR
+#endif
+
 #ifndef SD_BOTH
 #define SD_BOTH SHUT_RDWR
 #endif

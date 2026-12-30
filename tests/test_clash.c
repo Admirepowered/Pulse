@@ -641,6 +641,115 @@ static void test_tun_stack_and_customizations(void) {
     printf("[PASS] test_tun_stack_and_customizations\n");
 }
 
+/* Mock subscription HTTP server: relative 302 redirect + UTF-8 BOM + Content-Length keep-alive */
+#if PLATFORM_IS_WINDOWS
+static unsigned __stdcall mock_sub_server_thread(void* raw)
+#else
+static void* mock_sub_server_thread(void* raw)
+#endif
+{
+    MockOrigin* mo = (MockOrigin*)raw;
+    const char* yaml_body =
+        "\xEF\xBB\xBF"
+        "mixed-port: 7890\n"
+        "mode: rule\n"
+        "proxies:\n"
+        "  - { name: SubNode-HK, type: socks5, server: 127.0.0.1, port: 1080 }\n"
+        "proxy-groups:\n"
+        "  - { name: Proxy, type: select, proxies: [SubNode-HK, DIRECT] }\n"
+        "rules:\n"
+        "  - MATCH,Proxy\n";
+
+    while (!mo->stop) {
+        SOCKET c = accept(mo->listen_sock, NULL, NULL);
+        if (c == INVALID_SOCKET) break;
+        char req[1024] = {0};
+        int r = recv(c, req, sizeof(req) - 1, 0);
+        if (r > 0) {
+            if (strncmp(req, "GET /redir ", 11) == 0) {
+                const char* redir =
+                    "HTTP/1.1 302 Found\r\n"
+                    "Location: /real-sub\r\n"
+                    "Content-Length: 0\r\n\r\n";
+                send_all_socket(c, (const uint8_t*)redir, strlen(redir));
+            } else {
+                char hdr[512];
+                int hlen = snprintf(hdr, sizeof(hdr),
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: text/yaml\r\n"
+                    "Subscription-Userinfo: upload=1024; download=2048; total=1048576; expire=1893456000\r\n"
+                    "Content-Length: %zu\r\n"
+                    "Connection: keep-alive\r\n\r\n",
+                    strlen(yaml_body));
+                send_all_socket(c, (const uint8_t*)hdr, (size_t)hlen);
+                send_all_socket(c, (const uint8_t*)yaml_body, strlen(yaml_body));
+                /* Deliberately hold socket briefly to verify Content-Length early completion! */
+                sleep_ms(300);
+            }
+        }
+        shutdown(c, SD_BOTH);
+        closesocket(c);
+    }
+#if PLATFORM_IS_WINDOWS
+    return 0;
+#else
+    return NULL;
+#endif
+}
+
+static void test_subscription_http_fetch(void) {
+    printf("[TEST] test_subscription_http_fetch...\n");
+    platform_init_network();
+
+    MockOrigin mo = { INVALID_SOCKET, 0 };
+    mo.listen_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    CHECK(mo.listen_sock != INVALID_SOCKET);
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sin.sin_port = 0;
+    CHECK(bind(mo.listen_sock, (struct sockaddr*)&sin, (int)sizeof(sin)) == 0);
+    CHECK(listen(mo.listen_sock, 4) == 0);
+    socklen_t slen = (socklen_t)sizeof(sin);
+    CHECK(getsockname(mo.listen_sock, (struct sockaddr*)&sin, &slen) == 0);
+    int sub_port = ntohs(sin.sin_port);
+
+#if PLATFORM_IS_WINDOWS
+    HANDLE h = (HANDLE)_beginthreadex(NULL, 0, mock_sub_server_thread, &mo, 0, NULL);
+#else
+    pthread_t th;
+    pthread_create(&th, NULL, mock_sub_server_thread, &mo);
+#endif
+
+    char url[128];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d/redir", sub_port);
+    ClashSubDownload dl;
+    char err[256] = {0};
+    CHECK(clash_http_fetch_subscription(url, false, NULL, 0, &dl, err, sizeof(err)) == 0);
+    CHECK(dl.body != NULL && dl.body_len > 0);
+    CHECK((unsigned char)dl.body[0] != 0xEF); /* UTF-8 BOM stripped */
+    CHECK(dl.upload == 1024 && dl.download == 2048 && dl.total == 1048576);
+
+    ClashAppStore store;
+    clash_store_init(&store, "./tmp-test-sub-store");
+    CHECK(clash_store_commit_downloaded_subscription(&store, url, "MockSub", &dl, err, sizeof(err)) == 0);
+    CHECK(store.profile_count >= 1);
+    clash_sub_download_free(&dl);
+    clash_store_free(&store);
+
+    mo.stop = 1;
+    shutdown(mo.listen_sock, SD_BOTH);
+    closesocket(mo.listen_sock);
+#if PLATFORM_IS_WINDOWS
+    WaitForSingleObject(h, 2000);
+    CloseHandle(h);
+#else
+    pthread_join(th, NULL);
+#endif
+    printf("[PASS] test_subscription_http_fetch\n");
+}
+
 #if PLATFORM_IS_WINDOWS
 static LONG WINAPI crash_handler(EXCEPTION_POINTERS* ep) {
     fprintf(stderr, "CRASH code=0x%08lx addr=0x%p base=0x%p\n",
@@ -662,6 +771,7 @@ int main(void) {
     test_engine_controller_and_proxy();
     test_mmdb_and_relay();
     test_tun_stack_and_customizations();
+    test_subscription_http_fetch();
     printf("ALL PULSE-C CLASH TESTS PASSED!\n");
     return 0;
 }

@@ -39,6 +39,35 @@ typedef enum {
 #define MAX_CUSTOM_RULES_EDIT 128
 #define YAML_EDITOR_CAP (512 * 1024)
 
+typedef enum {
+    ASYNC_JOB_NONE = 0,
+    ASYNC_JOB_IMPORT_SUB,
+    ASYNC_JOB_UPDATE_SUB,
+    ASYNC_JOB_DOWNLOAD_MMDB,
+    ASYNC_JOB_WEBDAV_UPLOAD,
+    ASYNC_JOB_WEBDAV_DOWNLOAD,
+    ASYNC_JOB_DELAY_SINGLE
+} AsyncJobKind;
+
+typedef struct {
+    volatile int active;
+    volatile int completed;
+    AsyncJobKind kind;
+    char label[256];
+    char target_id[128];
+    char url[512];
+    char name[128];
+    char mmdb_dst[CONFIG_PATH_LEN];
+    bool use_proxy;
+    int mixed_port;
+    ClashAppStore webdav_cfg;
+
+    int rc;
+    int delay_ms;
+    char err_msg[256];
+    ClashSubDownload sub_dl;
+} PulseAsyncJob;
+
 typedef struct {
     cui_app* app;
     ClashEngine* engine;
@@ -158,6 +187,9 @@ typedef struct {
     bool tray_has_placement;
     cui_window_placement tray_saved_placement;
     volatile int ui_minimized;
+
+    /* Background network task state (keeps UI responsive with animated loading banner) */
+    PulseAsyncJob async_job;
 } PulseUIState;
 
 static int64_t now_ms_ui(void) {
@@ -334,6 +366,183 @@ static void wake_ui_callback(void* user) {
     if (s && s->app && !s->ui_minimized) {
         cui_app_wake(s->app);
     }
+}
+
+/* --- Background Async Network Worker (Prevents UI Freeze on Download/Update) --- */
+
+#if PLATFORM_IS_WINDOWS
+static unsigned __stdcall pulse_async_job_thread(void* raw)
+#else
+static void* pulse_async_job_thread(void* raw)
+#endif
+{
+    PulseUIState* s = (PulseUIState*)raw;
+    PulseAsyncJob* j = &s->async_job;
+    j->rc = -1;
+    j->delay_ms = -1;
+    j->err_msg[0] = '\0';
+
+    switch (j->kind) {
+        case ASYNC_JOB_IMPORT_SUB:
+        case ASYNC_JOB_UPDATE_SUB:
+            j->rc = clash_http_fetch_subscription(j->url, j->use_proxy, "127.0.0.1", j->mixed_port,
+                                                  &j->sub_dl, j->err_msg, sizeof(j->err_msg));
+            break;
+        case ASYNC_JOB_DOWNLOAD_MMDB:
+            j->rc = clash_geodata_download_mmdb(j->mmdb_dst, j->use_proxy, "127.0.0.1", j->mixed_port,
+                                                j->err_msg, sizeof(j->err_msg));
+            break;
+        case ASYNC_JOB_WEBDAV_UPLOAD:
+            j->rc = clash_webdav_upload(&j->webdav_cfg, j->use_proxy, j->err_msg, sizeof(j->err_msg));
+            break;
+        case ASYNC_JOB_WEBDAV_DOWNLOAD:
+            j->rc = clash_webdav_download(&j->webdav_cfg, j->use_proxy, j->err_msg, sizeof(j->err_msg));
+            clash_store_free(&j->webdav_cfg);
+            break;
+        case ASYNC_JOB_DELAY_SINGLE:
+            j->delay_ms = clash_engine_test_proxy_delay(s->engine, j->target_id, j->url, 4500);
+            j->rc = (j->delay_ms > 0) ? 0 : -1;
+            break;
+        default:
+            break;
+    }
+
+    j->completed = 1;
+    j->active = 0;
+    wake_ui_callback(s);
+#if PLATFORM_IS_WINDOWS
+    return 0;
+#else
+    return NULL;
+#endif
+}
+
+static bool launch_async_job(PulseUIState* s, AsyncJobKind kind, const char* label) {
+    if (!s || s->async_job.active) {
+        set_status(s, CUI_TONE_WARNING, "当前已有后台任务正在执行，请稍候...");
+        return false;
+    }
+    PulseAsyncJob* j = &s->async_job;
+    clash_sub_download_free(&j->sub_dl);
+    j->kind = kind;
+    snprintf(j->label, sizeof(j->label), "%s", label ? label : "正在后台处理...");
+    j->rc = -1;
+    j->delay_ms = -1;
+    j->err_msg[0] = '\0';
+    j->completed = 0;
+    j->active = 1;
+
+    clash_engine_log(s->engine, CLASH_LOG_INFO, "ui", "%s", j->label);
+
+#if PLATFORM_IS_WINDOWS
+    HANDLE h = (HANDLE)_beginthreadex(NULL, 0, pulse_async_job_thread, s, 0, NULL);
+    if (!h) {
+        j->active = 0;
+        set_status(s, CUI_TONE_DANGER, "无法启动后台下载线程");
+        return false;
+    }
+    CloseHandle(h);
+#else
+    pthread_t tid;
+    if (pthread_create(&tid, NULL, pulse_async_job_thread, s) != 0) {
+        j->active = 0;
+        set_status(s, CUI_TONE_DANGER, "无法启动后台下载线程");
+        return false;
+    }
+    pthread_detach(tid);
+#endif
+    return true;
+}
+
+static void poll_async_job_completion(PulseUIState* s) {
+    if (!s || !s->async_job.completed || s->async_job.active) return;
+    PulseAsyncJob* j = &s->async_job;
+    j->completed = 0;
+
+    switch (j->kind) {
+        case ASYNC_JOB_IMPORT_SUB:
+            if (j->rc == 0) {
+                char cerr[256] = {0};
+                if (clash_store_commit_downloaded_subscription(&s->store, j->url, j->name,
+                                                               &j->sub_dl, cerr, sizeof(cerr)) == 0) {
+                    s->sub_url_input[0] = '\0';
+                    s->sub_name_input[0] = '\0';
+                    load_active_profile_into_engine(s);
+                    set_status(s, CUI_TONE_SUCCESS, "订阅导入成功并已设为当前配置");
+                } else {
+                    set_status(s, CUI_TONE_DANGER, cerr[0] ? cerr : "订阅保存失败");
+                }
+            } else {
+                set_status(s, CUI_TONE_DANGER, j->err_msg[0] ? j->err_msg : "订阅下载失败");
+            }
+            clash_sub_download_free(&j->sub_dl);
+            break;
+
+        case ASYNC_JOB_UPDATE_SUB:
+            if (j->rc == 0) {
+                char cerr[256] = {0};
+                if (clash_store_commit_updated_profile(&s->store, j->target_id,
+                                                       &j->sub_dl, cerr, sizeof(cerr)) == 0) {
+                    if (strcmp(s->store.active_profile_id, j->target_id) == 0) {
+                        load_active_profile_into_engine(s);
+                    }
+                    set_status(s, CUI_TONE_SUCCESS, "订阅已更新并热重载");
+                } else {
+                    set_status(s, CUI_TONE_DANGER, cerr[0] ? cerr : "订阅保存失败");
+                }
+            } else {
+                set_status(s, CUI_TONE_DANGER, j->err_msg[0] ? j->err_msg : "订阅更新失败");
+            }
+            clash_sub_download_free(&j->sub_dl);
+            break;
+
+        case ASYNC_JOB_DOWNLOAD_MMDB:
+            if (j->rc == 0) {
+                snprintf(s->mmdb_buf, sizeof(s->mmdb_buf), "%s", j->mmdb_dst);
+                snprintf(s->store.mmdb_path, sizeof(s->store.mmdb_path), "%s", j->mmdb_dst);
+                clash_store_save(&s->store);
+                load_active_profile_into_engine(s);
+                set_status(s, CUI_TONE_SUCCESS, "Country.mmdb 下载并加载成功");
+            } else {
+                set_status(s, CUI_TONE_DANGER, j->err_msg[0] ? j->err_msg : "Country.mmdb 下载失败");
+            }
+            break;
+
+        case ASYNC_JOB_WEBDAV_UPLOAD:
+            if (j->rc == 0) {
+                set_status(s, CUI_TONE_SUCCESS, "已上传配置备份到 WebDAV");
+            } else {
+                set_status(s, CUI_TONE_DANGER, j->err_msg[0] ? j->err_msg : "WebDAV 上传失败");
+            }
+            break;
+
+        case ASYNC_JOB_WEBDAV_DOWNLOAD:
+            if (j->rc == 0) {
+                s->store.profile_count = 0;
+                clash_store_load(&s->store);
+                sync_settings_buffers(s);
+                load_active_profile_into_engine(s);
+                set_status(s, CUI_TONE_SUCCESS, "已从 WebDAV 恢复配置");
+            } else {
+                set_status(s, CUI_TONE_DANGER, j->err_msg[0] ? j->err_msg : "WebDAV 恢复失败");
+            }
+            break;
+
+        case ASYNC_JOB_DELAY_SINGLE: {
+            char msg[256];
+            if (j->delay_ms > 0) {
+                snprintf(msg, sizeof(msg), "%s 延迟: %d ms", j->target_id, j->delay_ms);
+                set_status(s, CUI_TONE_SUCCESS, msg);
+            } else {
+                snprintf(msg, sizeof(msg), "%s 测速超时", j->target_id);
+                set_status(s, CUI_TONE_WARNING, msg);
+            }
+            break;
+        }
+        default:
+            break;
+    }
+    j->kind = ASYNC_JOB_NONE;
 }
 
 static void open_custom_rules_modal(PulseUIState* s, const char* profile_id) {
@@ -873,21 +1082,20 @@ static void draw_proxies(cui_ctx* ui, PulseUIState* s) {
         clash_engine_select_proxy(s->engine, grp_name_copy, clicked_member);
     }
     if (test_single_member[0]) {
-        int ms = clash_engine_test_proxy_delay(s->engine, test_single_member, grp_url_copy, 4500);
-        char msg[256];
-        if (ms > 0) {
-            snprintf(msg, sizeof(msg), "%s 延迟: %d ms", test_single_member, ms);
-            set_status(s, CUI_TONE_SUCCESS, msg);
-        } else {
-            snprintf(msg, sizeof(msg), "%s 测速超时", test_single_member);
-            set_status(s, CUI_TONE_WARNING, msg);
-        }
+        snprintf(s->async_job.target_id, sizeof(s->async_job.target_id), "%s", test_single_member);
+        snprintf(s->async_job.url, sizeof(s->async_job.url), "%s", grp_url_copy);
+        char lbl[256];
+        snprintf(lbl, sizeof(lbl), "正在测速节点 %s ...", test_single_member);
+        launch_async_job(s, ASYNC_JOB_DELAY_SINGLE, lbl);
     }
 }
 
 /* --- Page 2: Profiles --- */
 
 static void draw_profiles(cui_ctx* ui, PulseUIState* s) {
+    bool job_busy = s->async_job.active != 0;
+    bool importing_sub = job_busy && s->async_job.kind == ASYNC_JOB_IMPORT_SUB;
+
     /* Import Subscription / Local / Paste YAML Card */
     cui_card(ui, .width = CUI_FILL, .pad = 16, .gap = 12) {
         cui_label(ui, "导入 Clash 订阅或本地 YAML 配置");
@@ -900,17 +1108,20 @@ static void draw_profiles(cui_ctx* ui, PulseUIState* s) {
                 cui_input(ui, "sub_name", s->sub_name_input, sizeof(s->sub_name_input),
                           .placeholder = "配置名称 (可选)");
             }
-            if (cui_button(ui, "下载订阅", .icon = CUI_ICON_DOWNLOAD, .variant = CUI_BUTTON_PRIMARY, .size = CUI_SIZE_SM)) {
-                char err[256] = {0};
-                if (clash_store_import_url(&s->store, s->sub_url_input, s->sub_name_input,
-                                           s->store.subscription_proxy, "127.0.0.1", s->store.mixed_port,
-                                           err, sizeof(err)) == 0) {
-                    s->sub_url_input[0] = '\0';
-                    s->sub_name_input[0] = '\0';
-                    load_active_profile_into_engine(s);
-                    set_status(s, CUI_TONE_SUCCESS, "订阅导入成功并已设为当前配置");
+            if (cui_button(ui, importing_sub ? "下载中..." : "下载订阅",
+                           .icon = CUI_ICON_DOWNLOAD, .variant = CUI_BUTTON_PRIMARY, .size = CUI_SIZE_SM,
+                           .loading = importing_sub, .disabled = job_busy && !importing_sub)) {
+                if (!s->sub_url_input[0]) {
+                    set_status(s, CUI_TONE_WARNING, "请先粘贴订阅链接 (http:// 或 https://)");
                 } else {
-                    set_status(s, CUI_TONE_DANGER, err[0] ? err : "订阅下载失败");
+                    snprintf(s->async_job.url, sizeof(s->async_job.url), "%s", s->sub_url_input);
+                    snprintf(s->async_job.name, sizeof(s->async_job.name), "%s", s->sub_name_input);
+                    s->async_job.use_proxy = s->store.subscription_proxy;
+                    s->async_job.mixed_port = s->store.mixed_port;
+                    char lbl[256];
+                    snprintf(lbl, sizeof(lbl), "正在下载订阅%s: %.120s",
+                             s->store.subscription_proxy ? " (经本地代理)" : "", s->sub_url_input);
+                    launch_async_job(s, ASYNC_JOB_IMPORT_SUB, lbl);
                 }
             }
             if (cui_button(ui, "本地 YAML", .icon = CUI_ICON_FOLDER_OPEN, .variant = CUI_BUTTON_OUTLINE, .size = CUI_SIZE_SM)) {
@@ -977,7 +1188,11 @@ static void draw_profiles(cui_ctx* ui, PulseUIState* s) {
                         }
                     }
                     if (p->url[0]) {
-                        if (cui_button(ui, "更新", .icon = CUI_ICON_REFRESH_CW, .size = CUI_SIZE_SM, .variant = CUI_BUTTON_OUTLINE)) {
+                        bool updating_this = job_busy && s->async_job.kind == ASYNC_JOB_UPDATE_SUB &&
+                                             strcmp(s->async_job.target_id, p->id) == 0;
+                        if (cui_button(ui, updating_this ? "更新中..." : "更新",
+                                       .icon = CUI_ICON_REFRESH_CW, .size = CUI_SIZE_SM, .variant = CUI_BUTTON_OUTLINE,
+                                       .loading = updating_this, .disabled = job_busy && !updating_this)) {
                             snprintf(update_id, sizeof(update_id), "%s", p->id);
                         }
                     }
@@ -1019,15 +1234,22 @@ static void draw_profiles(cui_ctx* ui, PulseUIState* s) {
         }
     }
     if (update_id[0]) {
-        char err[256] = {0};
-        if (clash_store_update_profile(&s->store, update_id, s->store.subscription_proxy,
-                                       "127.0.0.1", s->store.mixed_port, err, sizeof(err)) == 0) {
-            if (strcmp(s->store.active_profile_id, update_id) == 0) {
-                load_active_profile_into_engine(s);
+        const ClashProfileItem* up_item = NULL;
+        for (int i = 0; i < s->store.profile_count; ++i) {
+            if (strcmp(s->store.profiles[i].id, update_id) == 0) {
+                up_item = &s->store.profiles[i];
+                break;
             }
-            set_status(s, CUI_TONE_SUCCESS, "订阅已更新并热重载");
-        } else {
-            set_status(s, CUI_TONE_DANGER, err[0] ? err : "订阅更新失败");
+        }
+        if (up_item && up_item->url[0]) {
+            snprintf(s->async_job.target_id, sizeof(s->async_job.target_id), "%s", up_item->id);
+            snprintf(s->async_job.url, sizeof(s->async_job.url), "%s", up_item->url);
+            s->async_job.use_proxy = s->store.subscription_proxy;
+            s->async_job.mixed_port = s->store.mixed_port;
+            char lbl[256];
+            snprintf(lbl, sizeof(lbl), "正在更新订阅 [%s]%s...",
+                     up_item->name, s->store.subscription_proxy ? " (经本地代理)" : "");
+            launch_async_job(s, ASYNC_JOB_UPDATE_SUB, lbl);
         }
     }
     if (edit_yaml_id[0]) open_yaml_editor_modal(s, edit_yaml_id, false);
@@ -1359,19 +1581,14 @@ static void draw_tun(cui_ctx* ui, PulseUIState* s) {
         cui_text(ui, s->store.mmdb_path[0] ? s->store.mmdb_path : "未检测到 Country.mmdb，点击右侧按钮下载",
                  .size = 12, .color = CUI_COLOR_TEXT_SECONDARY, .width = CUI_FILL, .nowrap = true);
         if (!has_mmdb) {
-            if (cui_button(ui, "下载 Country.mmdb", .icon = CUI_ICON_DOWNLOAD, .size = CUI_SIZE_SM, .variant = CUI_BUTTON_OUTLINE)) {
-                char dst[CONFIG_PATH_LEN], err[256] = {0};
-                snprintf(dst, sizeof(dst), "%s/Country.mmdb", s->store.data_dir);
-                if (clash_geodata_download_mmdb(dst, clash_engine_is_running(s->engine),
-                                                "127.0.0.1", s->store.mixed_port, err, sizeof(err)) == 0) {
-                    snprintf(s->store.mmdb_path, sizeof(s->store.mmdb_path), "%s", dst);
-                    snprintf(s->mmdb_buf, sizeof(s->mmdb_buf), "%s", dst);
-                    clash_store_save(&s->store);
-                    load_active_profile_into_engine(s);
-                    set_status(s, CUI_TONE_SUCCESS, "Country.mmdb 下载并加载成功");
-                } else {
-                    set_status(s, CUI_TONE_DANGER, err[0] ? err : "下载失败");
-                }
+            bool dl_mmdb = s->async_job.active && s->async_job.kind == ASYNC_JOB_DOWNLOAD_MMDB;
+            if (cui_button(ui, dl_mmdb ? "下载中..." : "下载 Country.mmdb",
+                           .icon = CUI_ICON_DOWNLOAD, .size = CUI_SIZE_SM, .variant = CUI_BUTTON_OUTLINE,
+                           .loading = dl_mmdb, .disabled = s->async_job.active && !dl_mmdb)) {
+                snprintf(s->async_job.mmdb_dst, sizeof(s->async_job.mmdb_dst), "%s/Country.mmdb", s->store.data_dir);
+                s->async_job.use_proxy = clash_engine_is_running(s->engine);
+                s->async_job.mixed_port = s->store.mixed_port;
+                launch_async_job(s, ASYNC_JOB_DOWNLOAD_MMDB, "正在下载 GeoIP 数据库 Country.mmdb ...");
             }
         }
     }
@@ -1583,18 +1800,15 @@ static void draw_settings(cui_ctx* ui, PulseUIState* s) {
                     snprintf(s->mmdb_buf, sizeof(s->mmdb_buf), "%s", chosen);
                 }
             }
-            if (cui_button(ui, "下载", .icon = CUI_ICON_DOWNLOAD, .variant = CUI_BUTTON_OUTLINE, .size = CUI_SIZE_SM)) {
-                char dst[CONFIG_PATH_LEN], err[256] = {0};
-                snprintf(dst, sizeof(dst), "%s/Country.mmdb", s->store.data_dir);
-                if (clash_geodata_download_mmdb(dst, clash_engine_is_running(s->engine),
-                                                "127.0.0.1", s->store.mixed_port, err, sizeof(err)) == 0) {
-                    snprintf(s->mmdb_buf, sizeof(s->mmdb_buf), "%s", dst);
-                    snprintf(s->store.mmdb_path, sizeof(s->store.mmdb_path), "%s", dst);
-                    clash_store_save(&s->store);
-                    load_active_profile_into_engine(s);
-                    set_status(s, CUI_TONE_SUCCESS, "Country.mmdb 下载成功");
-                } else {
-                    set_status(s, CUI_TONE_DANGER, err[0] ? err : "下载失败");
+            {
+                bool dl_mmdb = s->async_job.active && s->async_job.kind == ASYNC_JOB_DOWNLOAD_MMDB;
+                if (cui_button(ui, dl_mmdb ? "下载中..." : "下载",
+                               .icon = CUI_ICON_DOWNLOAD, .variant = CUI_BUTTON_OUTLINE, .size = CUI_SIZE_SM,
+                               .loading = dl_mmdb, .disabled = s->async_job.active && !dl_mmdb)) {
+                    snprintf(s->async_job.mmdb_dst, sizeof(s->async_job.mmdb_dst), "%s/Country.mmdb", s->store.data_dir);
+                    s->async_job.use_proxy = clash_engine_is_running(s->engine);
+                    s->async_job.mixed_port = s->store.mixed_port;
+                    launch_async_job(s, ASYNC_JOB_DOWNLOAD_MMDB, "正在下载 GeoIP 数据库 Country.mmdb ...");
                 }
             }
         }
@@ -1687,30 +1901,34 @@ static void draw_settings(cui_ctx* ui, PulseUIState* s) {
                 }
             }
             cui_row(ui, .gap = 8) {
-                if (cui_button(ui, "上传备份", .icon = CUI_ICON_UPLOAD, .size = CUI_SIZE_SM, .variant = CUI_BUTTON_OUTLINE)) {
+                bool wd_up = s->async_job.active && s->async_job.kind == ASYNC_JOB_WEBDAV_UPLOAD;
+                bool wd_dn = s->async_job.active && s->async_job.kind == ASYNC_JOB_WEBDAV_DOWNLOAD;
+                if (cui_button(ui, wd_up ? "上传中..." : "上传备份",
+                               .icon = CUI_ICON_UPLOAD, .size = CUI_SIZE_SM, .variant = CUI_BUTTON_OUTLINE,
+                               .loading = wd_up, .disabled = s->async_job.active && !wd_up)) {
                     snprintf(s->store.webdav_url, sizeof(s->store.webdav_url), "%s", s->webdav_url_buf);
                     snprintf(s->store.webdav_user, sizeof(s->store.webdav_user), "%s", s->webdav_user_buf);
                     snprintf(s->store.webdav_pass, sizeof(s->store.webdav_pass), "%s", s->webdav_pass_buf);
                     clash_store_save(&s->store);
-                    char err[256] = {0};
-                    if (clash_webdav_upload(&s->store, clash_engine_is_running(s->engine), err, sizeof(err)) == 0) {
-                        set_status(s, CUI_TONE_SUCCESS, "已上传配置备份到 WebDAV");
-                    } else {
-                        set_status(s, CUI_TONE_DANGER, err[0] ? err : "WebDAV 上传失败");
-                    }
+                    s->async_job.webdav_cfg = s->store;
+                    s->async_job.webdav_cfg.profiles = NULL;
+                    s->async_job.webdav_cfg.profile_count = 0;
+                    s->async_job.webdav_cfg.profile_cap = 0;
+                    s->async_job.use_proxy = clash_engine_is_running(s->engine);
+                    launch_async_job(s, ASYNC_JOB_WEBDAV_UPLOAD, "正在上传配置备份到 WebDAV ...");
                 }
-                if (cui_button(ui, "恢复备份", .icon = CUI_ICON_DOWNLOAD, .size = CUI_SIZE_SM, .variant = CUI_BUTTON_OUTLINE)) {
+                if (cui_button(ui, wd_dn ? "恢复中..." : "恢复备份",
+                               .icon = CUI_ICON_DOWNLOAD, .size = CUI_SIZE_SM, .variant = CUI_BUTTON_OUTLINE,
+                               .loading = wd_dn, .disabled = s->async_job.active && !wd_dn)) {
                     snprintf(s->store.webdav_url, sizeof(s->store.webdav_url), "%s", s->webdav_url_buf);
                     snprintf(s->store.webdav_user, sizeof(s->store.webdav_user), "%s", s->webdav_user_buf);
                     snprintf(s->store.webdav_pass, sizeof(s->store.webdav_pass), "%s", s->webdav_pass_buf);
-                    char err[256] = {0};
-                    if (clash_webdav_download(&s->store, clash_engine_is_running(s->engine), err, sizeof(err)) == 0) {
-                        sync_settings_buffers(s);
-                        load_active_profile_into_engine(s);
-                        set_status(s, CUI_TONE_SUCCESS, "已从 WebDAV 恢复配置");
-                    } else {
-                        set_status(s, CUI_TONE_DANGER, err[0] ? err : "WebDAV 恢复失败");
-                    }
+                    s->async_job.webdav_cfg = s->store;
+                    s->async_job.webdav_cfg.profiles = NULL;
+                    s->async_job.webdav_cfg.profile_count = 0;
+                    s->async_job.webdav_cfg.profile_cap = 0;
+                    s->async_job.use_proxy = clash_engine_is_running(s->engine);
+                    launch_async_job(s, ASYNC_JOB_WEBDAV_DOWNLOAD, "正在从 WebDAV 恢复配置备份 ...");
                 }
             }
         }
@@ -2187,6 +2405,9 @@ static void pulse_frame(cui_ctx* ui, void* user) {
     bool narrow = cui_viewport_size(ui).x < 780;
     s->ui_minimized = (cui_app_window_state(s->app) == CUI_WINDOW_MINIMIZED) ? 1 : 0;
 
+    /* Pick up finished background download / update / delay test results on UI thread */
+    poll_async_job_completion(s);
+
     /* Handle tray events & close interception */
     if (s->tray) {
         ClashTrayEvent tev = clash_tray_poll_event(s->tray);
@@ -2237,6 +2458,17 @@ static void pulse_frame(cui_ctx* ui, void* user) {
             draw_topbar(ui, s);
 
             cui_scroll(ui, .id = "main_content_scroll", .width = CUI_FILL, .height = CUI_FILL, .pad = 22, .gap = 16) {
+                if (s->async_job.active) {
+                    cui_card(ui, .width = CUI_FILL, .pad_x = 16, .pad_y = 12, .gap = 8) {
+                        cui_row(ui, .width = CUI_FILL, .align = CUI_ALIGN_CENTER, .gap = 10) {
+                            cui_spinner(ui, 18);
+                            cui_text(ui, s->async_job.label, .font = CUI_FONT_MEDIUM, .size = 13,
+                                     .width = CUI_FILL, .nowrap = true);
+                            cui_badge(ui, "后台处理中", .tone = CUI_TONE_ACCENT, .dot = true);
+                        }
+                        cui_progress(ui, 0.0f, .indeterminate = true, .tone = CUI_TONE_ACCENT, .height = 4);
+                    }
+                }
                 if (s->status_msg[0] && now_ms_ui() < s->status_expire_ms) {
                     cui_alert(ui, s->status_msg, .tone = s->status_tone);
                 }
@@ -2599,8 +2831,11 @@ int main(int argc, char** argv) {
     }
     clash_engine_destroy(state->engine);
     clash_store_free(&state->store);
+    clash_sub_download_free(&state->async_job.sub_dl);
     free(state->yaml_editor_buf);
-    free(state);
+    if (!state->async_job.active) {
+        free(state);
+    }
     clash_single_instance_release();
     return 0;
 }

@@ -53,14 +53,25 @@ AR_BIN="$(find /usr/local/osxcross/bin -maxdepth 1 -name "${CMAKE_ARCH}-apple-da
 [ -n "$AR_BIN" ] || AR_BIN="$(find /usr/local/osxcross/bin -maxdepth 1 -name '*-ar' 2>/dev/null | head -n 1 || true)"
 RANLIB_BIN="$(find /usr/local/osxcross/bin -maxdepth 1 -name "${CMAKE_ARCH}-apple-darwin*-ranlib" 2>/dev/null | head -n 1 || true)"
 [ -n "$RANLIB_BIN" ] || RANLIB_BIN="$(find /usr/local/osxcross/bin -maxdepth 1 -name '*-ranlib' 2>/dev/null | head -n 1 || true)"
+INSTALL_NAME_TOOL_BIN="$(find /usr/local/osxcross/bin -maxdepth 1 -name "${CMAKE_ARCH}-apple-darwin*-install_name_tool" 2>/dev/null | head -n 1 || true)"
+[ -n "$INSTALL_NAME_TOOL_BIN" ] || INSTALL_NAME_TOOL_BIN="$(find /usr/local/osxcross/bin -maxdepth 1 -name '*-install_name_tool' 2>/dev/null | head -n 1 || true)"
+STRIP_BIN="$(find /usr/local/osxcross/bin -maxdepth 1 -name "${CMAKE_ARCH}-apple-darwin*-strip" 2>/dev/null | head -n 1 || true)"
+[ -n "$STRIP_BIN" ] || STRIP_BIN="$(find /usr/local/osxcross/bin -maxdepth 1 -name '*-strip' 2>/dev/null | head -n 1 || true)"
+NM_BIN="$(find /usr/local/osxcross/bin -maxdepth 1 -name "${CMAKE_ARCH}-apple-darwin*-nm" 2>/dev/null | head -n 1 || true)"
+[ -n "$NM_BIN" ] || NM_BIN="$(find /usr/local/osxcross/bin -maxdepth 1 -name '*-nm' 2>/dev/null | head -n 1 || true)"
 [ -n "$AR_BIN" ] || AR_BIN="$(command -v llvm-ar || command -v ar)"
 [ -n "$RANLIB_BIN" ] || RANLIB_BIN="$(command -v llvm-ranlib || command -v ranlib)"
+[ -n "$INSTALL_NAME_TOOL_BIN" ] || INSTALL_NAME_TOOL_BIN="$(find /usr -name '*install_name_tool*' 2>/dev/null | head -n 1 || true)"
+[ -n "$INSTALL_NAME_TOOL_BIN" ] || INSTALL_NAME_TOOL_BIN="$(command -v true)"
+[ -n "$STRIP_BIN" ] || STRIP_BIN="$(command -v llvm-strip || command -v strip)"
+[ -n "$NM_BIN" ] || NM_BIN="$(command -v llvm-nm || command -v nm)"
 
 echo "=== Cross-compiling Pulse C + CUI for darwin/${CMAKE_ARCH} ==="
-echo "CC:      $CC_PATH"
-echo "SDK:     $SDK_ROOT"
-echo "AR:      $AR_BIN"
-echo "RANLIB:  $RANLIB_BIN"
+echo "CC:                $CC_PATH"
+echo "SDK:               $SDK_ROOT"
+echo "AR:                $AR_BIN"
+echo "RANLIB:            $RANLIB_BIN"
+echo "INSTALL_NAME_TOOL: $INSTALL_NAME_TOOL_BIN"
 "$CC_PATH" --version | head -n 2
 
 DEPS_PREFIX="/workspace/.cross-deps/darwin-${CMAKE_ARCH}"
@@ -79,6 +90,9 @@ set(CMAKE_CXX_COMPILER "${CXX_PATH}")
 set(CMAKE_OBJC_COMPILER "${CC_PATH}")
 set(CMAKE_AR "${AR_BIN}" CACHE FILEPATH "Archiver" FORCE)
 set(CMAKE_RANLIB "${RANLIB_BIN}" CACHE FILEPATH "Ranlib" FORCE)
+set(CMAKE_INSTALL_NAME_TOOL "${INSTALL_NAME_TOOL_BIN}" CACHE FILEPATH "install_name_tool" FORCE)
+set(CMAKE_STRIP "${STRIP_BIN}" CACHE FILEPATH "strip" FORCE)
+set(CMAKE_NM "${NM_BIN}" CACHE FILEPATH "nm" FORCE)
 set(CMAKE_PREFIX_PATH "${DEPS_PREFIX}")
 set(CMAKE_FIND_ROOT_PATH "${DEPS_PREFIX}" "${SDK_ROOT}")
 set(CMAKE_IGNORE_PATH "/usr/lib;/usr/lib/x86_64-linux-gnu;/lib;/lib/x86_64-linux-gnu;/usr/include;/usr/local/lib;/usr/local/include")
@@ -123,6 +137,7 @@ if [ ! -f "${DEPS_PREFIX}/lib/libnghttp3.a" ] || [ ! -f "${DEPS_PREFIX}/lib/pkgc
     -DCMAKE_TOOLCHAIN_FILE="${TOOLCHAIN_FILE}" \
     -DCMAKE_INSTALL_PREFIX="${DEPS_PREFIX}" \
     -DENABLE_LIB_ONLY=ON \
+    -DENABLE_SHARED_LIB=OFF \
     -DBUILD_SHARED_LIBS=OFF \
     -DENABLE_STATIC_LIB=ON
   cmake --build "${TMP_NG}/build"
@@ -131,6 +146,9 @@ if [ ! -f "${DEPS_PREFIX}/lib/libnghttp3.a" ] || [ ! -f "${DEPS_PREFIX}/lib/pkgc
 else
   echo "=== Reusing cached nghttp3 in ${DEPS_PREFIX} ==="
 fi
+
+# Ensure static-only linking against OpenSSL and nghttp3 (no stray .dylib references)
+rm -f "${DEPS_PREFIX}"/lib/*.dylib
 
 # 3. Optional __isPlatformVersionAtLeast shim when osxcross lacks libclang_rt.osx.a
 EXTRA_LDFLAGS="-mmacosx-version-min=${MIN_MACOS}"

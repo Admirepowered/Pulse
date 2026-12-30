@@ -636,6 +636,23 @@ static void test_tun_stack_and_customizations(void) {
     clash_config_match(merged, "custom-override.test", "", 443, "127.0.0.1", 0, false, NULL, &cm);
     CHECK(cm.action == ROUTE_ACTION_DIRECT);
 
+    /* Verify persistent proxy delay cache survives fresh reload */
+    int bi = clash_config_find_proxy(merged, "BaseNode");
+    int ci = clash_config_find_proxy(merged, "CustomNode1");
+    CHECK(bi >= 0 && ci >= 0);
+    merged->proxies[bi].delay_ms = 88;
+    merged->proxies[ci].delay_ms = -1;
+    CHECK(clash_store_save_delays(&store, ap->id, merged) == 0);
+
+    ClashConfig* reloaded = clash_config_create();
+    CHECK(clash_config_load_yaml_file(reloaded, ap->file_path, NULL, 0) == 0);
+    clash_store_apply_profile_customizations(&store, ap->id, reloaded);
+    int rbi = clash_config_find_proxy(reloaded, "BaseNode");
+    int rci = clash_config_find_proxy(reloaded, "CustomNode1");
+    CHECK(rbi >= 0 && reloaded->proxies[rbi].delay_ms == 88);
+    CHECK(rci >= 0 && reloaded->proxies[rci].delay_ms == -1);
+    clash_config_destroy(reloaded);
+
     clash_config_destroy(merged);
     clash_store_free(&store);
     printf("[PASS] test_tun_stack_and_customizations\n");

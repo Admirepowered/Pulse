@@ -907,6 +907,15 @@ int clash_store_delete_profile(ClashAppStore* store, const char* profile_id) {
     }
     if (idx < 0) return -1;
     remove(store->profiles[idx].file_path);
+    {
+        char side[CONFIG_PATH_LEN];
+        snprintf(side, sizeof(side), "%s/profiles/%s.rules.ini", store->data_dir, profile_id);
+        remove(side);
+        snprintf(side, sizeof(side), "%s/profiles/%s.custom.ini", store->data_dir, profile_id);
+        remove(side);
+        snprintf(side, sizeof(side), "%s/profiles/%s.delays.ini", store->data_dir, profile_id);
+        remove(side);
+    }
     for (int i = idx; i + 1 < store->profile_count; ++i) {
         store->profiles[i] = store->profiles[i + 1];
     }
@@ -1484,6 +1493,59 @@ int clash_store_remove_group_member(const ClashAppStore* store, const char* prof
     return rc;
 }
 
+static void delays_file_path(const ClashAppStore* store, const char* profile_id, char* out, size_t out_sz) {
+    snprintf(out, out_sz, "%s/profiles/%s.delays.ini", store->data_dir, profile_id);
+}
+
+int clash_store_save_delays(const ClashAppStore* store, const char* profile_id, const ClashConfig* cfg) {
+    if (!store || !profile_id || !profile_id[0] || !cfg) return -1;
+    char path[CONFIG_PATH_LEN];
+    char tmp_path[CONFIG_PATH_LEN + 8];
+    delays_file_path(store, profile_id, path, sizeof(path));
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+
+    FILE* f = fopen(tmp_path, "wb");
+    if (!f) return -1;
+    for (int i = 0; i < cfg->proxy_count; ++i) {
+        if (cfg->proxies[i].delay_ms != 0 && cfg->proxies[i].name[0]) {
+            fprintf(f, "%d\t%s\n", cfg->proxies[i].delay_ms, cfg->proxies[i].name);
+        }
+    }
+    fclose(f);
+    remove(path);
+    if (rename(tmp_path, path) != 0) {
+        remove(tmp_path);
+        return -1;
+    }
+    return 0;
+}
+
+int clash_store_load_delays(const ClashAppStore* store, const char* profile_id, ClashConfig* cfg) {
+    if (!store || !profile_id || !profile_id[0] || !cfg) return -1;
+    char path[CONFIG_PATH_LEN];
+    delays_file_path(store, profile_id, path, sizeof(path));
+    FILE* f = fopen(path, "rb");
+    if (!f) return 0;
+
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        size_t l = strlen(line);
+        while (l > 0 && (line[l - 1] == '\r' || line[l - 1] == '\n')) line[--l] = '\0';
+        char* tab = strchr(line, '\t');
+        if (!tab || !tab[1]) continue;
+        *tab = '\0';
+        int ms = atoi(line);
+        if (ms == 0) continue;
+        const char* pname = tab + 1;
+        int pi = clash_config_find_proxy(cfg, pname);
+        if (pi >= 0) {
+            cfg->proxies[pi].delay_ms = ms;
+        }
+    }
+    fclose(f);
+    return 0;
+}
+
 void clash_store_apply_profile_customizations(const ClashAppStore* store, const char* profile_id, ClashConfig* cfg) {
     if (!store || !profile_id || !profile_id[0] || !cfg) return;
 
@@ -1515,7 +1577,10 @@ void clash_store_apply_profile_customizations(const ClashAppStore* store, const 
         clash_custom_nodes_free(&cn);
     }
 
-    /* 2. Prepend custom rules in reverse order so rule[0] stays highest priority */
+    /* 2. Restore cached proxy latency results (so users don't have to re-test on every restart/reload) */
+    clash_store_load_delays(store, profile_id, cfg);
+
+    /* 3. Prepend custom rules in reverse order so rule[0] stays highest priority */
     ClashCustomRule* crules = NULL;
     int rcount = 0;
     if (clash_store_load_custom_rules(store, profile_id, &crules, &rcount) == 0 && rcount > 0) {

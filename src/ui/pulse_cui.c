@@ -190,6 +190,10 @@ typedef struct {
 
     /* Background network task state (keeps UI responsive with animated loading banner) */
     PulseAsyncJob async_job;
+
+    /* Persistent proxy delay cache tracking */
+    uint64_t last_saved_delay_rev;
+    int64_t last_delay_save_ms;
 } PulseUIState;
 
 static int64_t now_ms_ui(void) {
@@ -300,6 +304,29 @@ static void apply_store_to_engine(PulseUIState* s) {
     clash_engine_set_log_level(s->engine, s->store.log_level);
     clash_engine_set_controller(s->engine, s->store.external_controller, s->store.secret);
     clash_engine_set_controller_enabled(s->engine, s->store.controller_enabled);
+}
+
+static void save_active_profile_delays(PulseUIState* s) {
+    if (!s || !s->engine) return;
+    const ClashProfileItem* p = clash_store_active_profile(&s->store);
+    if (!p || !p->id[0]) return;
+    uint64_t rev = clash_engine_get_delay_revision(s->engine);
+    ClashConfig* cfg = clash_engine_lock_config(s->engine);
+    if (cfg) {
+        clash_store_save_delays(&s->store, p->id, cfg);
+    }
+    clash_engine_unlock_config(s->engine);
+    s->last_saved_delay_rev = rev;
+    s->last_delay_save_ms = now_ms_ui();
+}
+
+static void maybe_flush_delay_cache(PulseUIState* s, bool force) {
+    if (!s || !s->engine) return;
+    uint64_t rev = clash_engine_get_delay_revision(s->engine);
+    if (rev == s->last_saved_delay_rev) return;
+    if (force || s->last_delay_save_ms == 0 || (now_ms_ui() - s->last_delay_save_ms) >= 500) {
+        save_active_profile_delays(s);
+    }
 }
 
 static bool load_active_profile_into_engine(PulseUIState* s) {
@@ -530,6 +557,7 @@ static void poll_async_job_completion(PulseUIState* s) {
 
         case ASYNC_JOB_DELAY_SINGLE: {
             char msg[256];
+            maybe_flush_delay_cache(s, true);
             if (j->delay_ms > 0) {
                 snprintf(msg, sizeof(msg), "%s 延迟: %d ms", j->target_id, j->delay_ms);
                 set_status(s, CUI_TONE_SUCCESS, msg);
@@ -1227,6 +1255,7 @@ static void draw_profiles(cui_ctx* ui, PulseUIState* s) {
     }
 
     if (activate_id[0]) {
+        maybe_flush_delay_cache(s, true);
         snprintf(s->store.active_profile_id, sizeof(s->store.active_profile_id), "%s", activate_id);
         clash_store_save(&s->store);
         if (load_active_profile_into_engine(s)) {
@@ -2407,6 +2436,7 @@ static void pulse_frame(cui_ctx* ui, void* user) {
 
     /* Pick up finished background download / update / delay test results on UI thread */
     poll_async_job_completion(s);
+    maybe_flush_delay_cache(s, false);
 
     /* Handle tray events & close interception */
     if (s->tray) {
@@ -2589,6 +2619,7 @@ static bool create_ui_window(PulseUIState* state, bool headless, bool force_soft
 
 static void destroy_ui_window_for_tray(PulseUIState* state) {
     if (!state) return;
+    maybe_flush_delay_cache(state, true);
     if (state->app) {
         if (cui_app_placement(state->app, &state->tray_saved_placement)) {
             state->tray_has_placement = true;
@@ -2819,6 +2850,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    maybe_flush_delay_cache(state, true);
     if (state->store.system_proxy && clash_engine_is_running(state->engine)) {
         clash_sysproxy_set(false, "127.0.0.1", state->store.mixed_port);
     }

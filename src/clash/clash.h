@@ -336,6 +336,7 @@ int clash_engine_test_proxy_delay(ClashEngine* engine, const char* proxy_name,
                                   const char* test_url, int timeout_ms);
 void clash_engine_test_group_async(ClashEngine* engine, const char* group_name,
                                    const char* test_url, int timeout_ms);
+uint64_t clash_engine_get_delay_revision(ClashEngine* engine);
 
 /* --- Snapshots for UI & optional REST Controller --- */
 void clash_engine_log(ClashEngine* engine, ClashLogLevel level, const char* source, const char* fmt, ...);
@@ -501,6 +502,10 @@ int clash_store_add_group_member(const ClashAppStore* store, const char* profile
 int clash_store_remove_group_member(const ClashAppStore* store, const char* profile_id,
                                     const char* group_name, const char* member_name);
 void clash_store_apply_profile_customizations(const ClashAppStore* store, const char* profile_id, ClashConfig* cfg);
+
+/* Per-profile cached proxy latency (delay_ms) persistence */
+int clash_store_save_delays(const ClashAppStore* store, const char* profile_id, const ClashConfig* cfg);
+int clash_store_load_delays(const ClashAppStore* store, const char* profile_id, ClashConfig* cfg);
 
 /* GeoData & WebDAV */
 void clash_store_discover_mmdb(ClashAppStore* store);

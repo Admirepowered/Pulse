@@ -93,6 +93,9 @@ struct ClashEngine {
     ClashMutex wake_lock;
     ClashEventCallback wake_cb;
     void* wake_user;
+
+    /* Monotonic counter incremented whenever any proxy delay_ms changes */
+    uint64_t delay_revision;
 };
 
 void clash_mutex_init(ClashMutex* m);

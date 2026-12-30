@@ -1109,6 +1109,13 @@ static void preserve_selected_groups(ClashConfig* next_cfg, const ClashConfig* p
             }
         }
     }
+    for (int i = 0; i < next_cfg->proxy_count; ++i) {
+        if (next_cfg->proxies[i].delay_ms != 0) continue;
+        int old_pi = clash_config_find_proxy(prev_cfg, next_cfg->proxies[i].name);
+        if (old_pi >= 0 && prev_cfg->proxies[old_pi].delay_ms != 0) {
+            next_cfg->proxies[i].delay_ms = prev_cfg->proxies[old_pi].delay_ms;
+        }
+    }
 }
 
 int clash_engine_load_yaml(ClashEngine* engine, const char* yaml_text, const char* mmdb_path,
@@ -1769,10 +1776,19 @@ int clash_engine_test_proxy_delay(ClashEngine* engine, const char* proxy_name,
     if (engine->config && proxy_idx >= 0 && proxy_idx < engine->config->proxy_count &&
         strcmp(engine->config->proxies[proxy_idx].name, ep.name) == 0) {
         engine->config->proxies[proxy_idx].delay_ms = delay_ms;
+        engine->delay_revision++;
     }
     clash_mutex_unlock(&engine->lock);
     notify_ui(engine);
     return delay_ms;
+}
+
+uint64_t clash_engine_get_delay_revision(ClashEngine* engine) {
+    if (!engine) return 0;
+    clash_mutex_lock(&engine->lock);
+    uint64_t rev = engine->delay_revision;
+    clash_mutex_unlock(&engine->lock);
+    return rev;
 }
 
 typedef struct {
@@ -1878,7 +1894,11 @@ static void* group_test_thread(void* raw)
     for (int i = 0; i < pool.count; ++i) free(pool.names[i]);
     free(pool.names);
     clash_mutex_destroy(&pool.idx_lock);
+    clash_mutex_lock(&engine->lock);
+    engine->delay_revision++;
+    clash_mutex_unlock(&engine->lock);
     clash_engine_log(engine, CLASH_LOG_INFO, "clash", "Latency test finished for [%s]", a->group_name);
+    notify_ui(engine);
     free(a);
 #if PLATFORM_IS_WINDOWS
     return 0;

@@ -24,6 +24,10 @@
 #include <zlib.h>
 #endif
 
+#if defined(__ANDROID__)
+extern void clash_android_get_insets(int* top_pt, int* bottom_pt);
+#endif
+
 typedef enum {
     PAGE_DASHBOARD = 0,
     PAGE_PROXIES,
@@ -46,7 +50,8 @@ typedef enum {
     ASYNC_JOB_DOWNLOAD_MMDB,
     ASYNC_JOB_WEBDAV_UPLOAD,
     ASYNC_JOB_WEBDAV_DOWNLOAD,
-    ASYNC_JOB_DELAY_SINGLE
+    ASYNC_JOB_DELAY_SINGLE,
+    ASYNC_JOB_TOGGLE_TUN
 } AsyncJobKind;
 
 typedef struct {
@@ -61,6 +66,7 @@ typedef struct {
     bool use_proxy;
     int mixed_port;
     ClashAppStore webdav_cfg;
+    ClashTunConfig tun_cfg;
 
     int rc;
     int delay_ms;
@@ -430,6 +436,9 @@ static void* pulse_async_job_thread(void* raw)
             j->delay_ms = clash_engine_test_proxy_delay(s->engine, j->target_id, j->url, 4500);
             j->rc = (j->delay_ms > 0) ? 0 : -1;
             break;
+        case ASYNC_JOB_TOGGLE_TUN:
+            j->rc = clash_engine_set_tun_config(s->engine, &j->tun_cfg, j->err_msg, sizeof(j->err_msg));
+            break;
         default:
             break;
     }
@@ -567,10 +576,51 @@ static void poll_async_job_completion(PulseUIState* s) {
             }
             break;
         }
+        case ASYNC_JOB_TOGGLE_TUN:
+            if (j->rc == 0) {
+                s->store.tun.enable = j->tun_cfg.enable;
+                clash_store_save(&s->store);
+                set_status(s, CUI_TONE_SUCCESS, j->tun_cfg.enable ? "TUN / VPN 虚拟网卡已开启" : "TUN / VPN 虚拟网卡已关闭");
+            } else {
+                s->store.tun.enable = false;
+                clash_store_save(&s->store);
+                set_status(s, CUI_TONE_WARNING, j->err_msg[0] ? j->err_msg : "开启 TUN / VPN 失败");
+            }
+            sync_tray_status(s);
+            break;
         default:
             break;
     }
     j->kind = ASYNC_JOB_NONE;
+}
+
+static void request_tun_toggle(PulseUIState* s, bool enable) {
+#if defined(__ANDROID__)
+    if (enable && !clash_engine_is_running(s->engine)) {
+        if (s->store.profile_count > 0) {
+            toggle_core(s);
+        } else {
+            set_status(s, CUI_TONE_WARNING, "请先在「配置」页导入 Clash 订阅或 YAML");
+            return;
+        }
+    }
+    s->store.tun.enable = enable;
+    s->async_job.tun_cfg = s->store.tun;
+    launch_async_job(s, ASYNC_JOB_TOGGLE_TUN,
+                     enable ? "正在请求 Android VPN 权限并启动纯 C TUN 栈..." : "正在关闭 Android VPN...");
+#else
+    s->store.tun.enable = enable;
+    clash_store_save(&s->store);
+    char terr[256] = {0};
+    if (clash_engine_set_tun_config(s->engine, &s->store.tun, terr, sizeof(terr)) == 0) {
+        set_status(s, CUI_TONE_SUCCESS, enable ? "TUN 虚拟网卡已开启" : "TUN 虚拟网卡已关闭");
+    } else {
+        s->store.tun.enable = false;
+        clash_store_save(&s->store);
+        set_status(s, CUI_TONE_WARNING, terr[0] ? terr : "开启 TUN 需要管理员权限");
+    }
+    sync_tray_status(s);
+#endif
 }
 
 static void open_custom_rules_modal(PulseUIState* s, const char* profile_id) {
@@ -684,40 +734,47 @@ static void draw_sidebar(cui_ctx* ui, PulseUIState* s) {
 static void draw_topbar(cui_ctx* ui, PulseUIState* s) {
     bool running = clash_engine_is_running(s->engine);
     bool tun_on = clash_engine_is_tun_running(s->engine);
-    bool narrow = cui_viewport_size(ui).x < 780;
+    float vw = cui_viewport_size(ui).x;
+    bool narrow = vw < 780;
+    bool mobile = vw < 600;
 
     static const char* page_titles[PAGE_COUNT] = {
         "仪表盘", "代理节点", "订阅与配置", "分流规则", "活动连接", "实时日志", "TUN 虚拟网卡", "偏好设置"
     };
 
-    cui_row(ui, .width = CUI_FILL, .pad_x = 24, .pad_y = 14, .gap = 10, .align = CUI_ALIGN_CENTER) {
+    cui_row(ui, .width = CUI_FILL, .pad_x = mobile ? 12 : 24, .pad_y = mobile ? 10 : 14,
+            .gap = mobile ? 6 : 10, .align = CUI_ALIGN_CENTER) {
         if (narrow && cui_icon_button(ui, CUI_ICON_LIST, .tooltip = "菜单")) {
             s->drawer_open = !s->drawer_open;
         }
-        cui_heading(ui, page_titles[s->page], 3);
-        cui_badge(ui, running ? "运行中" : "已停止",
-                  .tone = running ? CUI_TONE_SUCCESS : CUI_TONE_NEUTRAL, .dot = true);
+        cui_heading(ui, page_titles[s->page], mobile ? 4 : 3);
+        if (!mobile) {
+            cui_badge(ui, running ? "运行中" : "已停止",
+                      .tone = running ? CUI_TONE_SUCCESS : CUI_TONE_NEUTRAL, .dot = true);
+        }
         if (tun_on) {
-            cui_badge(ui, "TUN", .tone = CUI_TONE_ACCENT, .dot = true);
+            cui_badge(ui, "VPN", .tone = CUI_TONE_ACCENT, .dot = true);
         }
         cui_spacer(ui);
 
-        /* Quick Mode Switcher */
-        static const char* mode_items[3] = { "规则", "全局", "直连" };
-        int mode_idx = (int)s->store.mode;
-        if (cui_segmented(ui, "top_mode", mode_items, 3, &mode_idx, .size = CUI_SIZE_SM)) {
-            s->store.mode = (ClashMode)mode_idx;
-            clash_engine_set_mode(s->engine, s->store.mode);
-            clash_store_save(&s->store);
+        /* Quick Mode Switcher (shown inline on desktop/tablet; on Dashboard for narrow mobile) */
+        if (!mobile) {
+            static const char* mode_items[3] = { "规则", "全局", "直连" };
+            int mode_idx = (int)s->store.mode;
+            if (cui_segmented(ui, "top_mode", mode_items, 3, &mode_idx, .size = CUI_SIZE_SM)) {
+                s->store.mode = (ClashMode)mode_idx;
+                clash_engine_set_mode(s->engine, s->store.mode);
+                clash_store_save(&s->store);
+            }
         }
 
         /* Start / Stop Button */
         if (running) {
-            if (cui_button(ui, "停止核心", .icon = CUI_ICON_SQUARE, .variant = CUI_BUTTON_DANGER, .size = CUI_SIZE_SM)) {
+            if (cui_button(ui, mobile ? "停止" : "停止核心", .icon = CUI_ICON_SQUARE, .variant = CUI_BUTTON_DANGER, .size = CUI_SIZE_SM)) {
                 toggle_core(s);
             }
         } else {
-            if (cui_button(ui, "启动核心", .icon = CUI_ICON_PLAY, .variant = CUI_BUTTON_PRIMARY, .size = CUI_SIZE_SM)) {
+            if (cui_button(ui, mobile ? "启动" : "启动核心", .icon = CUI_ICON_PLAY, .variant = CUI_BUTTON_PRIMARY, .size = CUI_SIZE_SM)) {
                 toggle_core(s);
             }
         }
@@ -737,6 +794,29 @@ static void draw_topbar(cui_ctx* ui, PulseUIState* s) {
         }
     }
     cui_separator(ui);
+}
+
+static void draw_mobile_bottom_nav(cui_ctx* ui, PulseUIState* s) {
+    static const PulsePage nav_pages[5] = { PAGE_DASHBOARD, PAGE_PROXIES, PAGE_PROFILES, PAGE_TUN, PAGE_SETTINGS };
+    static const char* nav_labels[5] = { "仪表盘", "代理", "配置", "VPN", "设置" };
+    static const char* nav_icons[5] = {
+        CUI_ICON_LAYOUT_DASHBOARD, CUI_ICON_GLOBE, CUI_ICON_FILE_TEXT, CUI_ICON_SHIELD, CUI_ICON_SETTINGS
+    };
+
+    cui_separator(ui);
+    cui_row(ui, .width = CUI_FILL, .bg = CUI_COLOR_SURFACE_MUTED, .pad_x = 6, .pad_y = 6, .gap = 4, .align = CUI_ALIGN_CENTER) {
+        for (int i = 0; i < 5; ++i) {
+            bool sel = (s->page == nav_pages[i]);
+            cui_box(ui, .width = CUI_GROW(1), .min_width = 0) {
+                if (cui_button(ui, nav_labels[i], .icon = nav_icons[i],
+                               .variant = sel ? CUI_BUTTON_PRIMARY : CUI_BUTTON_GHOST,
+                               .size = CUI_SIZE_SM, .full_width = true)) {
+                    s->page = nav_pages[i];
+                    s->drawer_open = false;
+                }
+            }
+        }
+    }
 }
 
 /* --- Page 0: Dashboard --- */
@@ -795,9 +875,10 @@ static void draw_dashboard(cui_ctx* ui, PulseUIState* s) {
         }
     }
 
+    bool mobile = cui_viewport_size(ui).x < 600;
     /* Traffic Chart + Quick Controls */
     cui_row(ui, .width = CUI_FILL, .gap = 16, .align = CUI_ALIGN_STRETCH, .wrap = true) {
-        cui_card(ui, .width = CUI_GROW(2), .min_width = 360, .pad = 16, .gap = 12) {
+        cui_card(ui, .width = CUI_GROW(2), .min_width = mobile ? 0 : 360, .pad = 16, .gap = 12) {
             cui_row(ui, .width = CUI_FILL, .align = CUI_ALIGN_CENTER, .gap = 8) {
                 cui_column(ui, .gap = 2, .width = CUI_FILL) {
                     cui_label(ui, "实时流量趋势 (KB/s)");
@@ -815,8 +896,18 @@ static void draw_dashboard(cui_ctx* ui, PulseUIState* s) {
                            .height = 195, .format = "%.1f KB/s");
         }
 
-        cui_card(ui, .width = CUI_GROW(1), .min_width = 250, .pad = 16, .gap = 11) {
+        cui_card(ui, .width = CUI_GROW(1), .min_width = mobile ? 0 : 250, .pad = 16, .gap = 11) {
             cui_label(ui, "快捷开关");
+            if (mobile) {
+                static const char* mode_items[3] = { "规则", "全局", "直连" };
+                int mode_idx = (int)s->store.mode;
+                if (cui_segmented(ui, "dash_mob_mode", mode_items, 3, &mode_idx, .size = CUI_SIZE_SM, .full_width = true)) {
+                    s->store.mode = (ClashMode)mode_idx;
+                    clash_engine_set_mode(s->engine, s->store.mode);
+                    clash_store_save(&s->store);
+                }
+            }
+#if !defined(__ANDROID__)
             bool sys_proxy = s->store.system_proxy;
             if (cui_switch(ui, "系统代理 (HTTP/SOCKS)", &sys_proxy)) {
                 s->store.system_proxy = sys_proxy;
@@ -827,19 +918,16 @@ static void draw_dashboard(cui_ctx* ui, PulseUIState* s) {
                 sync_tray_status(s);
                 set_status(s, CUI_TONE_SUCCESS, sys_proxy ? "已开启系统代理" : "已关闭系统代理");
             }
+#endif
             bool tun_en = s->store.tun.enable;
-            if (cui_switch(ui, "TUN 虚拟网卡接管", &tun_en)) {
-                s->store.tun.enable = tun_en;
-                clash_store_save(&s->store);
-                char terr[256] = {0};
-                if (clash_engine_set_tun_config(s->engine, &s->store.tun, terr, sizeof(terr)) == 0) {
-                    set_status(s, CUI_TONE_SUCCESS, tun_en ? "TUN 虚拟网卡已开启" : "TUN 虚拟网卡已关闭");
-                } else {
-                    s->store.tun.enable = false;
-                    clash_store_save(&s->store);
-                    set_status(s, CUI_TONE_WARNING, terr[0] ? terr : "开启 TUN 需要管理员权限");
-                }
-                sync_tray_status(s);
+            if (cui_switch(ui,
+#if defined(__ANDROID__)
+                           "Android VPN 全局接管 (免 Root)",
+#else
+                           "TUN 虚拟网卡接管",
+#endif
+                           &tun_en)) {
+                request_tun_toggle(s, tun_en);
             }
             bool lan = s->store.allow_lan;
             if (cui_switch(ui, "允许局域网连接", &lan)) {
@@ -1135,6 +1223,15 @@ static void draw_profiles(cui_ctx* ui, PulseUIState* s) {
             cui_box(ui, .width = CUI_GROW(1), .min_width = 130) {
                 cui_input(ui, "sub_name", s->sub_name_input, sizeof(s->sub_name_input),
                           .placeholder = "配置名称 (可选)");
+            }
+            if (cui_icon_button(ui, CUI_ICON_CLIPBOARD, .size = CUI_SIZE_SM, .tooltip = "从剪贴板粘贴订阅链接")) {
+                const char* clip = cui_get_clipboard_text(ui);
+                if (clip && clip[0]) {
+                    snprintf(s->sub_url_input, sizeof(s->sub_url_input), "%s", clip);
+                    set_status(s, CUI_TONE_SUCCESS, "已从剪贴板粘贴订阅链接");
+                } else {
+                    set_status(s, CUI_TONE_WARNING, "剪贴板为空");
+                }
             }
             if (cui_button(ui, importing_sub ? "下载中..." : "下载订阅",
                            .icon = CUI_ICON_DOWNLOAD, .variant = CUI_BUTTON_PRIMARY, .size = CUI_SIZE_SM,
@@ -1659,20 +1756,26 @@ static void draw_tun(cui_ctx* ui, PulseUIState* s) {
         }
 
         bool tun_en = s->store.tun.enable;
-        if (cui_switch(ui, "启用 TUN 全局接管模式（需管理员权限，自动接管全系统 TCP/UDP 与 DNS）", &tun_en)) {
-            s->store.tun.enable = tun_en;
-            clash_store_save(&s->store);
-            char err[256] = {0};
-            if (clash_engine_set_tun_config(s->engine, &s->store.tun, err, sizeof(err)) == 0) {
-                set_status(s, CUI_TONE_SUCCESS, tun_en ? "TUN 模式已启用" : "TUN 模式已关闭");
-            } else {
-                s->store.tun.enable = false;
-                clash_store_save(&s->store);
-                set_status(s, CUI_TONE_DANGER, err[0] ? err : "TUN 启动失败");
-            }
-            sync_tray_status(s);
+        if (cui_switch(ui,
+#if defined(__ANDROID__)
+                       "启用 Android VPN 全局接管模式（免 Root，纯 C TUN 接管全机 TCP/UDP 与 DNS）",
+#else
+                       "启用 TUN 全局接管模式（需管理员权限，自动接管全系统 TCP/UDP 与 DNS）",
+#endif
+                       &tun_en)) {
+            request_tun_toggle(s, tun_en);
         }
 
+#if defined(__ANDROID__)
+        cui_card(ui, .width = CUI_FILL, .pad = 14, .gap = 6, .selected = true) {
+            cui_row(ui, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                cui_text(ui, "Android VpnService 模式", .font = CUI_FONT_MEDIUM, .size = 14);
+                cui_badge(ui, "免 Root", .tone = CUI_TONE_SUCCESS);
+            }
+            cui_text(ui, "使用系统标准 VpnService 建立虚拟 TUN 通道，自动排除 Pulse C 自身流量防回环，零 Root 接管全机 TCP/UDP 与 DNS。",
+                     .size = 12, .color = CUI_COLOR_TEXT_SECONDARY);
+        }
+#else
         /* Two Clean Selectable Driver Cards: Wintun vs TAP-Windows6 */
         cui_text(ui, "TUN 驱动模式", .size = 12, .color = CUI_COLOR_TEXT_SECONDARY);
         bool is_tap = strcmp(s->store.tun.driver, "tap") == 0;
@@ -1756,6 +1859,7 @@ static void draw_tun(cui_ctx* ui, PulseUIState* s) {
                 s->net_iface_count = clash_list_network_interfaces(s->net_ifaces, CLASH_MAX_NET_INTERFACES);
             }
         }
+#endif
     }
 
     /* Advanced TUN Parameters */
@@ -1781,12 +1885,20 @@ static void draw_tun(cui_ctx* ui, PulseUIState* s) {
             if (mtu_v >= 576 && mtu_v <= 65535) s->store.tun.mtu = mtu_v;
             if (s->tun_dns_buf[0]) snprintf(s->store.tun.dns_hijack, sizeof(s->store.tun.dns_hijack), "%s", s->tun_dns_buf);
             clash_store_save(&s->store);
+#if defined(__ANDROID__)
+            if (s->store.tun.enable) {
+                request_tun_toggle(s, true);
+            } else {
+                set_status(s, CUI_TONE_SUCCESS, "VPN / TUN 参数已保存");
+            }
+#else
             char err[256] = {0};
             if (clash_engine_set_tun_config(s->engine, &s->store.tun, err, sizeof(err)) == 0) {
                 set_status(s, CUI_TONE_SUCCESS, "TUN 配置已保存并应用");
             } else {
                 set_status(s, CUI_TONE_DANGER, err[0] ? err : "应用 TUN 配置失败");
             }
+#endif
         }
     }
 }
@@ -2431,7 +2543,6 @@ static void draw_modals(cui_ctx* ui, PulseUIState* s) {
 
 static void pulse_frame(cui_ctx* ui, void* user) {
     PulseUIState* s = (PulseUIState*)user;
-    bool narrow = cui_viewport_size(ui).x < 780;
     s->ui_minimized = (cui_app_window_state(s->app) == CUI_WINDOW_MINIMIZED) ? 1 : 0;
 
     /* Pick up finished background download / update / delay test results on UI thread */
@@ -2479,42 +2590,56 @@ static void pulse_frame(cui_ctx* ui, void* user) {
         }
     }
 
-    cui_row(ui, .width = CUI_FILL, .height = CUI_FILL, .bg = CUI_COLOR_BACKGROUND) {
-        if (!narrow || s->drawer_open) {
-            draw_sidebar(ui, s);
-        }
+    float vw = cui_viewport_size(ui).x;
+    bool narrow = vw < 780;
+    bool mobile = vw < 600;
+    int inset_top = 0, inset_bottom = 0;
+#if defined(__ANDROID__)
+    clash_android_get_insets(&inset_top, &inset_bottom);
+#endif
+    cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .bg = CUI_COLOR_BACKGROUND,
+               .pad_top = (float)inset_top, .pad_bottom = (float)inset_bottom) {
+        cui_row(ui, .width = CUI_FILL, .height = CUI_FILL) {
+            if (!narrow || s->drawer_open) {
+                draw_sidebar(ui, s);
+            }
 
-        cui_column(ui, .width = CUI_FILL, .min_width = 0, .height = CUI_FILL) {
-            draw_topbar(ui, s);
+            cui_column(ui, .width = CUI_FILL, .min_width = 0, .height = CUI_FILL) {
+                draw_topbar(ui, s);
 
-            cui_scroll(ui, .id = "main_content_scroll", .width = CUI_FILL, .height = CUI_FILL, .pad = 22, .gap = 16) {
-                if (s->async_job.active) {
-                    cui_card(ui, .width = CUI_FILL, .pad_x = 16, .pad_y = 12, .gap = 8) {
-                        cui_row(ui, .width = CUI_FILL, .align = CUI_ALIGN_CENTER, .gap = 10) {
-                            cui_spinner(ui, 18);
-                            cui_text(ui, s->async_job.label, .font = CUI_FONT_MEDIUM, .size = 13,
-                                     .width = CUI_FILL, .nowrap = true);
-                            cui_badge(ui, "后台处理中", .tone = CUI_TONE_ACCENT, .dot = true);
+                cui_scroll(ui, .id = "main_content_scroll", .width = CUI_FILL, .height = CUI_FILL,
+                           .pad = mobile ? 12 : 22, .gap = mobile ? 12 : 16) {
+                    if (s->async_job.active) {
+                        cui_card(ui, .width = CUI_FILL, .pad_x = 16, .pad_y = 12, .gap = 8) {
+                            cui_row(ui, .width = CUI_FILL, .align = CUI_ALIGN_CENTER, .gap = 10) {
+                                cui_spinner(ui, 18);
+                                cui_text(ui, s->async_job.label, .font = CUI_FONT_MEDIUM, .size = 13,
+                                         .width = CUI_FILL, .nowrap = true);
+                                cui_badge(ui, "后台处理中", .tone = CUI_TONE_ACCENT, .dot = true);
+                            }
+                            cui_progress(ui, 0.0f, .indeterminate = true, .tone = CUI_TONE_ACCENT, .height = 4);
                         }
-                        cui_progress(ui, 0.0f, .indeterminate = true, .tone = CUI_TONE_ACCENT, .height = 4);
+                    }
+                    if (s->status_msg[0] && now_ms_ui() < s->status_expire_ms) {
+                        cui_alert(ui, s->status_msg, .tone = s->status_tone);
+                    }
+
+                    switch (s->page) {
+                        case PAGE_DASHBOARD:   draw_dashboard(ui, s); break;
+                        case PAGE_PROXIES:     draw_proxies(ui, s); break;
+                        case PAGE_PROFILES:    draw_profiles(ui, s); break;
+                        case PAGE_RULES:       draw_rules(ui, s); break;
+                        case PAGE_CONNECTIONS: draw_connections(ui, s); break;
+                        case PAGE_LOGS:        draw_logs(ui, s); break;
+                        case PAGE_TUN:         draw_tun(ui, s); break;
+                        case PAGE_SETTINGS:    draw_settings(ui, s); break;
+                        default: break;
                     }
                 }
-                if (s->status_msg[0] && now_ms_ui() < s->status_expire_ms) {
-                    cui_alert(ui, s->status_msg, .tone = s->status_tone);
-                }
-
-                switch (s->page) {
-                    case PAGE_DASHBOARD:   draw_dashboard(ui, s); break;
-                    case PAGE_PROXIES:     draw_proxies(ui, s); break;
-                    case PAGE_PROFILES:    draw_profiles(ui, s); break;
-                    case PAGE_RULES:       draw_rules(ui, s); break;
-                    case PAGE_CONNECTIONS: draw_connections(ui, s); break;
-                    case PAGE_LOGS:        draw_logs(ui, s); break;
-                    case PAGE_TUN:         draw_tun(ui, s); break;
-                    case PAGE_SETTINGS:    draw_settings(ui, s); break;
-                    default: break;
-                }
             }
+        }
+        if (mobile) {
+            draw_mobile_bottom_nav(ui, s);
         }
     }
 
@@ -2646,7 +2771,7 @@ int main(int argc, char** argv) {
     const char* data_dir = NULL;
     bool dark_override = false;
 
-    for (int i = 1; i < argc; ++i) {
+    for (int i = 1; i < argc && argv; ++i) {
         if (strcmp(argv[i], "--screenshot-dir") == 0 && i + 1 < argc) {
             screenshot_dir = argv[++i];
         } else if (strcmp(argv[i], "--test-tray-memory") == 0 && i + 1 < argc) {
@@ -2671,6 +2796,10 @@ int main(int argc, char** argv) {
     state->is_admin = clash_is_administrator();
     clash_store_init(&state->store, data_dir);
     clash_store_load(&state->store);
+#if defined(__ANDROID__)
+    /* On Android, VpnService is explicitly toggled by the user after UI is live (never block cold launch). */
+    state->store.tun.enable = false;
+#endif
     if (dark_override) state->store.theme_mode = 2;
     sync_settings_buffers(state);
     state->net_iface_count = clash_list_network_interfaces(state->net_ifaces, CLASH_MAX_NET_INTERFACES);

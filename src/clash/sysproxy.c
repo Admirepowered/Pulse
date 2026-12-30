@@ -500,6 +500,10 @@ void clash_single_instance_release(void) {
 #include <unistd.h>
 
 int clash_sysproxy_set(bool enable, const char* host, int port) {
+#if defined(__ANDROID__)
+    (void)enable; (void)host; (void)port;
+    return 0;
+#else
     char cmd[512];
     const char* h = (host && host[0]) ? host : "127.0.0.1";
 #if defined(__APPLE__)
@@ -531,14 +535,24 @@ int clash_sysproxy_set(bool enable, const char* host, int port) {
     }
 #endif
     return system(cmd) == 0 ? 0 : -1;
+#endif
 }
 
-bool clash_is_administrator(void) { return geteuid() == 0; }
+bool clash_is_administrator(void) {
+#if defined(__ANDROID__)
+    return true; /* Android VpnService does not require root */
+#else
+    return geteuid() == 0;
+#endif
+}
 int clash_relaunch_as_admin(void) { return -1; }
 int clash_autostart_set(bool enable) { (void)enable; return 0; }
 bool clash_autostart_get(void) { return false; }
 
 void clash_open_directory(const char* path) {
+#if defined(__ANDROID__)
+    (void)path;
+#else
     if (!path || !path[0]) return;
     char cmd[CONFIG_PATH_LEN + 32];
 #if defined(__APPLE__)
@@ -547,6 +561,7 @@ void clash_open_directory(const char* path) {
     snprintf(cmd, sizeof(cmd), "xdg-open \"%s\" >/dev/null 2>&1 &", path);
 #endif
     (void)system(cmd);
+#endif
 }
 
 bool clash_lookup_process_by_port(uint16_t local_port, char* out, size_t out_sz) {

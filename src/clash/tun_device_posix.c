@@ -19,12 +19,18 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#if defined(__linux__)
+#if defined(__linux__) && !defined(__ANDROID__)
 #include <linux/if_tun.h>
 #elif defined(__APPLE__)
 #include <net/if_utun.h>
 #include <sys/kern_control.h>
 #include <sys/sys_domain.h>
+#endif
+
+#if defined(__ANDROID__)
+extern int clash_android_request_vpn_fd(const char* ip, int prefix, int mtu, const char* dns_ip,
+                                        char* err_buf, size_t err_size);
+extern void clash_android_stop_vpn(void);
 #endif
 
 struct ClashTunRuntime {
@@ -154,10 +160,12 @@ static void* posix_tun_read_thread(void* raw) {
 ClashTunRuntime* clash_tun_runtime_start(ClashEngine* engine, const ClashTunConfig* cfg,
                                          char* err_buf, size_t err_size) {
     if (!engine || !cfg) return NULL;
+#if !defined(__ANDROID__)
     if (geteuid() != 0) {
         if (err_buf) snprintf(err_buf, err_size, "TUN mode requires root privileges (sudo)");
         return NULL;
     }
+#endif
 
     char ip_s[32] = "198.18.0.1";
     int prefix = 30;
@@ -179,13 +187,22 @@ ClashTunRuntime* clash_tun_runtime_start(ClashEngine* engine, const ClashTunConf
     rt->fd = -1;
     rt->auto_route = cfg->auto_route;
 
+#if !defined(__ANDROID__)
     ClashNetInterface phys;
     if (cfg->auto_detect_interface && clash_detect_default_interface(cfg->device, &phys)) {
         clash_runtime_set_outbound_interface(phys.name, phys.ipv4_be, phys.if_index);
         rt->bound_outbound = true;
     }
+#endif
 
-#if defined(__linux__)
+#if defined(__ANDROID__)
+    int vpn_mtu = (cfg->mtu > 576 && cfg->mtu <= 1500) ? cfg->mtu : 1500;
+    rt->fd = clash_android_request_vpn_fd(ip_s, prefix, vpn_mtu, "198.18.0.2", err_buf, err_size);
+    if (rt->fd < 0) {
+        goto fail;
+    }
+    snprintf(rt->dev_name, sizeof(rt->dev_name), "android-vpn");
+#elif defined(__linux__)
     rt->fd = open("/dev/net/tun", O_RDWR);
     if (rt->fd < 0) {
         if (err_buf) snprintf(err_buf, err_size, "open /dev/net/tun failed: %s", strerror(errno));
@@ -278,7 +295,7 @@ void clash_tun_runtime_stop(ClashTunRuntime* rt) {
     }
     if (rt->auto_route && rt->dev_name[0]) {
         char cmd[256];
-#if defined(__linux__)
+#if defined(__linux__) && !defined(__ANDROID__)
         snprintf(cmd, sizeof(cmd), "ip route del 0.0.0.0/1 dev %s 2>/dev/null", rt->dev_name);
         (void)system(cmd);
         snprintf(cmd, sizeof(cmd), "ip route del 128.0.0.0/1 dev %s 2>/dev/null", rt->dev_name);
@@ -288,10 +305,15 @@ void clash_tun_runtime_stop(ClashTunRuntime* rt) {
         (void)system(cmd);
         snprintf(cmd, sizeof(cmd), "route -n delete -net 128.0.0.0/1 -interface %s >/dev/null 2>&1", rt->dev_name);
         (void)system(cmd);
+#else
+        (void)cmd;
 #endif
     }
     if (rt->stack) clash_tun_stack_destroy(rt->stack);
     if (rt->fd >= 0) close(rt->fd);
+#if defined(__ANDROID__)
+    clash_android_stop_vpn();
+#endif
     if (rt->bound_outbound) clash_runtime_set_outbound_interface("", 0, 0);
     free(rt);
 }

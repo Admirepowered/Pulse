@@ -40,6 +40,11 @@ static void ensure_dir_recursive(const char* dir) {
 }
 
 static void default_data_dir(char* out, size_t out_sz) {
+    const char* env_dir = getenv("PULSE_DATA_DIR");
+    if (env_dir && env_dir[0]) {
+        snprintf(out, out_sz, "%s", env_dir);
+        return;
+    }
 #if PLATFORM_IS_WINDOWS
     const char* appdata = getenv("APPDATA");
     if (appdata && appdata[0]) {

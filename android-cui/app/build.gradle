@@ -1,0 +1,47 @@
+apply plugin: 'com.android.application'
+
+android {
+    namespace 'com.pulse.cui'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'com.pulse.cui'
+        minSdk 24
+        targetSdk 35
+        versionCode 1
+        versionName '2.0.0'
+        manifestPlaceholders = [cuiLibName: 'pulse_cui']
+        buildConfigField "String", "LIB_NAME", '"pulse_cui"'
+        externalNativeBuild {
+            cmake {
+                abiFilters 'arm64-v8a'
+            }
+        }
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+
+    externalNativeBuild {
+        cmake {
+            path file('../CMakeLists.txt')
+            version '3.22.1+'
+        }
+    }
+
+    buildTypes {
+        debug {
+            debuggable true
+        }
+        release {
+            signingConfig signingConfigs.debug
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}

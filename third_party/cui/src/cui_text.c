@@ -267,6 +267,17 @@ cui_font cui_font_add_system_fallback(cui_ctx *ui) {
     };
     for (int i = 0; i < (int)(sizeof paths / sizeof paths[0]) && cjk < 0; i++)
         cjk = cui_font_load_file(ui, paths[i]);
+#elif defined(__ANDROID__)
+    static const char *const paths[] = {
+        "/system/fonts/MiSansVF.ttf",
+        "/system/fonts/HarmonyOS_Sans_SC.ttf",
+        "/system/fonts/NotoSansSC-Regular.ttf",
+        "/system/fonts/NotoSansCJK-Regular.ttc",
+        "/system/fonts/NotoSansSC-Regular.otf",
+        "/system/fonts/DroidSansFallback.ttf",
+    };
+    for (int i = 0; i < (int)(sizeof paths / sizeof paths[0]) && cjk < 0; i++)
+        cjk = cui_font_load_file(ui, paths[i]);
 #elif defined(__wasm__) || defined(__EMSCRIPTEN__) || defined(CUI_NO_FILESYSTEM)
     /* no system font files to read here, as for the emoji font */
 #else

@@ -1,0 +1,11 @@
+.deps/
+.gradle/
+.cxx/
+app/.cxx/
+build/
+app/build/
+build-native-*/
+build-apk-*/
+app/src/main/assets/Country.mmdb
+local.properties
+*.apk

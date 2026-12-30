@@ -151,6 +151,13 @@ typedef struct {
     char status_msg[256];
     cui_tone status_tone;
     int64_t status_expire_ms;
+
+    /* Zero-render tray sleep / restore lifecycle */
+    bool hide_to_tray_requested;
+    bool quit_app_requested;
+    bool tray_has_placement;
+    cui_window_placement tray_saved_placement;
+    volatile int ui_minimized;
 } PulseUIState;
 
 static int64_t now_ms_ui(void) {
@@ -286,6 +293,15 @@ static bool load_active_profile_into_engine(PulseUIState* s) {
     return true;
 }
 
+static void sync_tray_status(PulseUIState* s) {
+    if (!s || !s->tray) return;
+    clash_tray_set_status(s->tray, s->app != NULL,
+                          clash_engine_is_running(s->engine),
+                          s->store.system_proxy,
+                          clash_engine_is_tun_running(s->engine),
+                          s->store.mixed_port);
+}
+
 static void toggle_core(PulseUIState* s) {
     if (clash_engine_is_running(s->engine)) {
         if (s->store.system_proxy) {
@@ -310,11 +326,12 @@ static void toggle_core(PulseUIState* s) {
         }
         set_status(s, CUI_TONE_SUCCESS, "内置 Clash C 核心已启动（直连内核，无需控制端口）");
     }
+    sync_tray_status(s);
 }
 
 static void wake_ui_callback(void* user) {
     PulseUIState* s = (PulseUIState*)user;
-    if (s && s->app) {
+    if (s && s->app && !s->ui_minimized) {
         cui_app_wake(s->app);
     }
 }
@@ -475,6 +492,12 @@ static void draw_topbar(cui_ctx* ui, PulseUIState* s) {
             apply_theme_from_store(ui, s);
             clash_store_save(&s->store);
         }
+
+        /* Hide to System Tray (tears down UI & trims RAM to minimum) */
+        if (s->tray && cui_icon_button(ui, CUI_ICON_MINIMIZE_2, .tooltip = "隐藏到托盘 (停止渲染省内存)")) {
+            s->hide_to_tray_requested = true;
+            cui_app_quit(s->app);
+        }
     }
     cui_separator(ui);
 }
@@ -564,6 +587,7 @@ static void draw_dashboard(cui_ctx* ui, PulseUIState* s) {
                     clash_sysproxy_set(sys_proxy, "127.0.0.1", s->store.mixed_port);
                 }
                 clash_store_save(&s->store);
+                sync_tray_status(s);
                 set_status(s, CUI_TONE_SUCCESS, sys_proxy ? "已开启系统代理" : "已关闭系统代理");
             }
             bool tun_en = s->store.tun.enable;
@@ -578,6 +602,7 @@ static void draw_dashboard(cui_ctx* ui, PulseUIState* s) {
                     clash_store_save(&s->store);
                     set_status(s, CUI_TONE_WARNING, terr[0] ? terr : "开启 TUN 需要管理员权限");
                 }
+                sync_tray_status(s);
             }
             bool lan = s->store.allow_lan;
             if (cui_switch(ui, "允许局域网连接", &lan)) {
@@ -1359,9 +1384,12 @@ static void draw_tun(cui_ctx* ui, PulseUIState* s) {
                      .size = 12, .width = CUI_FILL, .nowrap = true);
 #if PLATFORM_IS_WINDOWS
             if (cui_button(ui, "以管理员身份重启 (UAC)", .icon = CUI_ICON_SHIELD, .variant = CUI_BUTTON_PRIMARY, .size = CUI_SIZE_SM)) {
+                clash_single_instance_release();
                 if (clash_relaunch_as_admin() == 0) {
+                    s->quit_app_requested = true;
                     cui_app_quit(s->app);
                 } else {
+                    clash_single_instance_acquire("PulseC");
                     set_status(s, CUI_TONE_DANGER, "UAC 提权已取消或失败");
                 }
             }
@@ -1396,6 +1424,7 @@ static void draw_tun(cui_ctx* ui, PulseUIState* s) {
                 clash_store_save(&s->store);
                 set_status(s, CUI_TONE_DANGER, err[0] ? err : "TUN 启动失败");
             }
+            sync_tray_status(s);
         }
 
         /* Two Clean Selectable Driver Cards: Wintun vs TAP-Windows6 */
@@ -1576,10 +1605,13 @@ static void draw_settings(cui_ctx* ui, PulseUIState* s) {
             cui_switch(ui, "允许局域网连接", &s->store.allow_lan);
         }
 
-        static const char* close_items[2] = { "最小化到系统托盘", "直接退出程序" };
+        static const char* close_items[2] = { "最小化到托盘 (释放UI内存)", "直接退出程序" };
         cui_row(ui, .width = CUI_FILL, .gap = 12, .align = CUI_ALIGN_CENTER) {
             cui_text(ui, "点击关闭窗口时:", .size = 13);
-            cui_segmented(ui, "set_close_beh", close_items, 2, &s->store.close_behavior, .size = CUI_SIZE_SM);
+            if (cui_segmented(ui, "set_close_beh", close_items, 2, &s->store.close_behavior, .size = CUI_SIZE_SM)) {
+                cui_app_set_intercept_close(s->app, s->tray != NULL && s->store.close_behavior == 0);
+                clash_store_save(&s->store);
+            }
         }
     }
 
@@ -1631,7 +1663,13 @@ static void draw_settings(cui_ctx* ui, PulseUIState* s) {
                 }
 #if PLATFORM_IS_WINDOWS
                 if (!s->is_admin && cui_button(ui, "管理员重启 (UAC)", .icon = CUI_ICON_SHIELD, .variant = CUI_BUTTON_OUTLINE, .size = CUI_SIZE_SM)) {
-                    if (clash_relaunch_as_admin() == 0) cui_app_quit(s->app);
+                    clash_single_instance_release();
+                    if (clash_relaunch_as_admin() == 0) {
+                        s->quit_app_requested = true;
+                        cui_app_quit(s->app);
+                    } else {
+                        clash_single_instance_acquire("PulseC");
+                    }
                 }
 #endif
             }
@@ -1689,7 +1727,7 @@ static void draw_settings(cui_ctx* ui, PulseUIState* s) {
         snprintf(s->store.webdav_user, sizeof(s->store.webdav_user), "%s", s->webdav_user_buf);
         snprintf(s->store.webdav_pass, sizeof(s->store.webdav_pass), "%s", s->webdav_pass_buf);
         clash_autostart_set(s->store.auto_start_os);
-        cui_app_set_intercept_close(s->app, s->store.close_behavior == 0);
+        cui_app_set_intercept_close(s->app, s->tray != NULL && s->store.close_behavior == 0);
         clash_store_save(&s->store);
         apply_store_to_engine(s);
         if (clash_engine_is_running(s->engine)) {
@@ -2147,12 +2185,16 @@ static void draw_modals(cui_ctx* ui, PulseUIState* s) {
 static void pulse_frame(cui_ctx* ui, void* user) {
     PulseUIState* s = (PulseUIState*)user;
     bool narrow = cui_viewport_size(ui).x < 780;
+    s->ui_minimized = (cui_app_window_state(s->app) == CUI_WINDOW_MINIMIZED) ? 1 : 0;
 
     /* Handle tray events & close interception */
     if (s->tray) {
         ClashTrayEvent tev = clash_tray_poll_event(s->tray);
         if (tev == CLASH_TRAY_EVENT_SHOW) {
             clash_tray_show_window(s->tray);
+        } else if (tev == CLASH_TRAY_EVENT_HIDE) {
+            s->hide_to_tray_requested = true;
+            cui_app_quit(s->app);
         } else if (tev == CLASH_TRAY_EVENT_TOGGLE_CORE) {
             toggle_core(s);
         } else if (tev == CLASH_TRAY_EVENT_TOGGLE_SYSPROXY) {
@@ -2161,13 +2203,26 @@ static void pulse_frame(cui_ctx* ui, void* user) {
                 clash_sysproxy_set(s->store.system_proxy, "127.0.0.1", s->store.mixed_port);
             }
             clash_store_save(&s->store);
+            sync_tray_status(s);
+        } else if (tev == CLASH_TRAY_EVENT_TOGGLE_TUN) {
+            s->store.tun.enable = !s->store.tun.enable;
+            char terr[256] = {0};
+            if (clash_engine_set_tun_config(s->engine, &s->store.tun, terr, sizeof(terr)) != 0) {
+                s->store.tun.enable = false;
+                set_status(s, CUI_TONE_WARNING, terr[0] ? terr : "开启 TUN 需要管理员权限");
+            }
+            clash_store_save(&s->store);
+            sync_tray_status(s);
         } else if (tev == CLASH_TRAY_EVENT_QUIT) {
+            s->quit_app_requested = true;
             cui_app_quit(s->app);
         }
         if (cui_app_close_requested(s->app)) {
             if (s->store.close_behavior == 0) {
-                clash_tray_hide_window(s->tray);
+                s->hide_to_tray_requested = true;
+                cui_app_quit(s->app);
             } else {
+                s->quit_app_requested = true;
                 cui_app_quit(s->app);
             }
         }
@@ -2260,8 +2315,70 @@ static int save_rgba_png(const char* path, const uint8_t* rgba, int w, int h) {
 }
 #endif
 
+static bool create_ui_window(PulseUIState* state, bool headless, bool force_software) {
+    cui_app_desc desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.title = "Pulse C - Pure C Clash Client";
+    desc.width = 1220;
+    desc.height = 780;
+    desc.min_width = 780;
+    desc.min_height = 540;
+    desc.load_system_cjk = true;
+    desc.follow_system_theme = (state->store.theme_mode == 0);
+    desc.theme = (state->store.theme_mode == 2) ? CUI_THEME_DARK : CUI_THEME_LIGHT;
+    desc.accent = (cui_accent)(state->store.accent_index < CUI_ACCENT_COUNT ? state->store.accent_index : CUI_ACCENT_BLUE);
+    if (!headless && state->tray_has_placement) {
+        desc.placement = &state->tray_saved_placement;
+    }
+    if (headless) {
+        desc.hidden = true;
+        desc.continuous = true;
+    }
+    if (force_software) {
+        desc.renderer = CUI_RENDERER_SOFTWARE;
+    }
+
+    state->app = cui_app_create(&desc);
+    if (!state->app) return false;
+    state->ui_minimized = 0;
+
+    if (!headless) {
+        if (state->tray) {
+            clash_tray_set_window(state->tray, cui_app_native_window(state->app));
+        }
+        cui_app_set_intercept_close(state->app, state->tray != NULL && state->store.close_behavior == 0);
+    }
+
+    clash_engine_set_wake_callback(state->engine, wake_ui_callback, state);
+    cui_app_set_live_frame(state->app, pulse_frame, state);
+    sync_tray_status(state);
+    return true;
+}
+
+static void destroy_ui_window_for_tray(PulseUIState* state) {
+    if (!state) return;
+    if (state->app) {
+        if (cui_app_placement(state->app, &state->tray_saved_placement)) {
+            state->tray_has_placement = true;
+        }
+        clash_engine_set_wake_callback(state->engine, NULL, NULL);
+        if (state->tray) {
+            clash_tray_set_window(state->tray, NULL);
+        }
+        cui_app_destroy(state->app);
+        state->app = NULL;
+    }
+    if (!state->show_yaml_modal && state->yaml_editor_buf) {
+        free(state->yaml_editor_buf);
+        state->yaml_editor_buf = NULL;
+    }
+    clash_trim_process_memory();
+    sync_tray_status(state);
+}
+
 int main(int argc, char** argv) {
     const char* screenshot_dir = NULL;
+    const char* tray_mem_report = NULL;
     const char* preload_config = NULL;
     const char* data_dir = NULL;
     bool dark_override = false;
@@ -2269,6 +2386,8 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--screenshot-dir") == 0 && i + 1 < argc) {
             screenshot_dir = argv[++i];
+        } else if (strcmp(argv[i], "--test-tray-memory") == 0 && i + 1 < argc) {
+            tray_mem_report = argv[++i];
         } else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
             preload_config = argv[++i];
         } else if (strcmp(argv[i], "--data-dir") == 0 && i + 1 < argc) {
@@ -2278,7 +2397,8 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (!screenshot_dir && !clash_single_instance_acquire("PulseC")) {
+    bool headless_mode = (screenshot_dir != NULL || tray_mem_report != NULL);
+    if (!headless_mode && !clash_single_instance_acquire("PulseC")) {
         return 0;
     }
 
@@ -2306,6 +2426,50 @@ int main(int argc, char** argv) {
     }
     load_active_profile_into_engine(state);
 
+    /* Automated zero-render tray sleep / recreate memory verification */
+    if (tray_mem_report) {
+        uint64_t mem_before_ui = clash_get_process_memory_bytes();
+        bool ok1 = create_ui_window(state, true, false);
+        if (ok1) {
+            for (int f = 0; f < 16; ++f) {
+                if (!cui_app_frame(state->app)) break;
+                pulse_frame(cui_app_ui(state->app), state);
+            }
+        }
+        uint64_t mem_ui_open_1 = clash_get_process_memory_bytes();
+        destroy_ui_window_for_tray(state);
+        uint64_t mem_tray_sleep_1 = clash_get_process_memory_bytes();
+
+        bool ok2 = create_ui_window(state, true, false);
+        if (ok2) {
+            for (int f = 0; f < 16; ++f) {
+                if (!cui_app_frame(state->app)) break;
+                pulse_frame(cui_app_ui(state->app), state);
+            }
+        }
+        uint64_t mem_ui_restored = clash_get_process_memory_bytes();
+        destroy_ui_window_for_tray(state);
+        uint64_t mem_tray_sleep_2 = clash_get_process_memory_bytes();
+
+        FILE* rf = (strcmp(tray_mem_report, "-") == 0) ? stdout : fopen(tray_mem_report, "w");
+        if (rf) {
+            fprintf(rf, "create1=%d create2=%d\n", ok1 ? 1 : 0, ok2 ? 1 : 0);
+            fprintf(rf, "mem_before_ui_bytes=%llu (%.2f MB)\n", (unsigned long long)mem_before_ui, (double)mem_before_ui / (1024.0 * 1024.0));
+            fprintf(rf, "mem_ui_open_1_bytes=%llu (%.2f MB)\n", (unsigned long long)mem_ui_open_1, (double)mem_ui_open_1 / (1024.0 * 1024.0));
+            fprintf(rf, "mem_tray_sleep_1_bytes=%llu (%.2f MB)\n", (unsigned long long)mem_tray_sleep_1, (double)mem_tray_sleep_1 / (1024.0 * 1024.0));
+            fprintf(rf, "mem_ui_restored_bytes=%llu (%.2f MB)\n", (unsigned long long)mem_ui_restored, (double)mem_ui_restored / (1024.0 * 1024.0));
+            fprintf(rf, "mem_tray_sleep_2_bytes=%llu (%.2f MB)\n", (unsigned long long)mem_tray_sleep_2, (double)mem_tray_sleep_2 / (1024.0 * 1024.0));
+            if (rf != stdout) fclose(rf);
+        }
+
+        clash_engine_stop(state->engine);
+        clash_engine_destroy(state->engine);
+        clash_store_free(&state->store);
+        free(state->yaml_editor_buf);
+        free(state);
+        return (ok1 && ok2) ? 0 : 1;
+    }
+
     /* Start in-process core automatically if configured (ZERO controller port bound!) */
     if (!screenshot_dir && state->store.auto_start_core && state->store.profile_count > 0) {
         char err[256] = {0};
@@ -2314,41 +2478,14 @@ int main(int argc, char** argv) {
         }
     }
 
-    cui_app_desc desc;
-    memset(&desc, 0, sizeof(desc));
-    desc.title = "Pulse C - Pure C Clash Client";
-    desc.width = 1220;
-    desc.height = 780;
-    desc.min_width = 780;
-    desc.min_height = 540;
-    desc.load_system_cjk = true;
-    desc.follow_system_theme = (state->store.theme_mode == 0);
-    desc.theme = (state->store.theme_mode == 2) ? CUI_THEME_DARK : CUI_THEME_LIGHT;
-    desc.accent = (cui_accent)(state->store.accent_index < CUI_ACCENT_COUNT ? state->store.accent_index : CUI_ACCENT_BLUE);
-    if (screenshot_dir) {
-        desc.hidden = true;
-        desc.continuous = true;
-        desc.renderer = CUI_RENDERER_SOFTWARE;
-    }
-
-    state->app = cui_app_create(&desc);
-    if (!state->app) {
-        clash_engine_destroy(state->engine);
-        clash_store_free(&state->store);
-        free(state);
-        return 1;
-    }
-
-    if (!screenshot_dir) {
-        state->tray = clash_tray_create(cui_app_native_window(state->app), "Pulse C - Pure C Clash");
-        cui_app_set_intercept_close(state->app, state->store.close_behavior == 0);
-    }
-
-    clash_engine_set_wake_callback(state->engine, wake_ui_callback, state);
-    cui_app_set_live_frame(state->app, pulse_frame, state);
-
 #if defined(PULSE_HAVE_ZLIB)
     if (screenshot_dir) {
+        if (!create_ui_window(state, true, true)) {
+            clash_engine_destroy(state->engine);
+            clash_store_free(&state->store);
+            free(state);
+            return 1;
+        }
         static const char* page_names[PAGE_COUNT] = {
             "dashboard", "proxies", "profiles", "rules", "connections", "logs", "tun", "settings"
         };
@@ -2356,7 +2493,7 @@ int main(int argc, char** argv) {
         clash_engine_log(state->engine, CLASH_LOG_INFO, "clash", "[TCP] 127.0.0.1:51420 (chrome.exe) --> www.google.com:443 match DomainKeyword(google) using Bitz Net");
         clash_engine_log(state->engine, CLASH_LOG_INFO, "tun", "Pure-C TUN stack ready (Wintun & TAP-Windows6 drivers bundled)");
 
-        int w = desc.width, h = desc.height;
+        int w = 1220, h = 780;
         uint8_t* rgba = (uint8_t*)malloc((size_t)w * (size_t)h * 4);
         if (rgba) {
             for (int p = 0; p < PAGE_COUNT; ++p) {
@@ -2384,8 +2521,70 @@ int main(int argc, char** argv) {
     }
 #endif
 
-    while (cui_app_frame(state->app)) {
-        pulse_frame(cui_app_ui(state->app), state);
+    /* Create persistent system tray icon once for the entire process lifetime */
+    state->tray = clash_tray_create(NULL, "Pulse C - Pure C Clash");
+    sync_tray_status(state);
+
+    /*
+     * Outer lifecycle loop:
+     *   - While window is visible: normal event-driven CUI frame loop.
+     *   - When hidden to tray: completely destroy cui_app (freeing CJK font ~20 MB,
+     *     OpenGL/GDI framebuffer, glyph atlas & UI arenas), trim working set, and
+     *     block in Win32 GetMessageW (0% CPU, 0 frames rendered) while the pure-C
+     *     Clash proxy core & TUN keep running seamlessly!
+     *   - Clicking tray icon recreates cui_app at its saved window placement in ~15 ms.
+     */
+    bool restoring_from_tray = false;
+    while (!state->quit_app_requested) {
+        if (!create_ui_window(state, false, false)) {
+            break;
+        }
+        if (restoring_from_tray && state->tray) {
+            clash_tray_show_window(state->tray);
+            restoring_from_tray = false;
+        }
+
+        while (cui_app_frame(state->app)) {
+            pulse_frame(cui_app_ui(state->app), state);
+        }
+
+        if (state->hide_to_tray_requested && !state->quit_app_requested && state->tray) {
+            state->hide_to_tray_requested = false;
+            destroy_ui_window_for_tray(state);
+            clash_engine_log(state->engine, CLASH_LOG_INFO, "ui",
+                             "Minimized to system tray: UI destroyed (0 rendering, memory trimmed)");
+
+            bool restore_ui = false;
+            while (!state->quit_app_requested && !restore_ui) {
+                ClashTrayEvent tev = clash_tray_wait_event(state->tray);
+                if (tev == CLASH_TRAY_EVENT_SHOW) {
+                    restore_ui = true;
+                    restoring_from_tray = true;
+                } else if (tev == CLASH_TRAY_EVENT_TOGGLE_CORE) {
+                    toggle_core(state);
+                    clash_trim_process_memory();
+                } else if (tev == CLASH_TRAY_EVENT_TOGGLE_SYSPROXY) {
+                    state->store.system_proxy = !state->store.system_proxy;
+                    if (clash_engine_is_running(state->engine)) {
+                        clash_sysproxy_set(state->store.system_proxy, "127.0.0.1", state->store.mixed_port);
+                    }
+                    clash_store_save(&state->store);
+                    sync_tray_status(state);
+                } else if (tev == CLASH_TRAY_EVENT_TOGGLE_TUN) {
+                    state->store.tun.enable = !state->store.tun.enable;
+                    char terr[256] = {0};
+                    if (clash_engine_set_tun_config(state->engine, &state->store.tun, terr, sizeof(terr)) != 0) {
+                        state->store.tun.enable = false;
+                    }
+                    clash_store_save(&state->store);
+                    sync_tray_status(state);
+                } else if (tev == CLASH_TRAY_EVENT_QUIT) {
+                    state->quit_app_requested = true;
+                }
+            }
+        } else {
+            state->quit_app_requested = true;
+        }
     }
 
     if (state->store.system_proxy && clash_engine_is_running(state->engine)) {
@@ -2394,7 +2593,10 @@ int main(int argc, char** argv) {
     clash_engine_set_wake_callback(state->engine, NULL, NULL);
     clash_engine_stop(state->engine);
     clash_tray_destroy(state->tray);
-    cui_app_destroy(state->app);
+    if (state->app) {
+        cui_app_destroy(state->app);
+        state->app = NULL;
+    }
     clash_engine_destroy(state->engine);
     clash_store_free(&state->store);
     free(state->yaml_editor_buf);

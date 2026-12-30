@@ -500,21 +500,28 @@ bool clash_autostart_get(void);
 void clash_open_directory(const char* path);
 bool clash_lookup_process_by_port(uint16_t local_port, char* out, size_t out_sz);
 uint64_t clash_get_process_memory_bytes(void);
+void clash_trim_process_memory(void);
 
 typedef struct ClashTray ClashTray;
 typedef enum {
     CLASH_TRAY_EVENT_NONE = 0,
     CLASH_TRAY_EVENT_SHOW = 1,
-    CLASH_TRAY_EVENT_TOGGLE_CORE = 2,
-    CLASH_TRAY_EVENT_TOGGLE_SYSPROXY = 3,
-    CLASH_TRAY_EVENT_QUIT = 4
+    CLASH_TRAY_EVENT_HIDE = 2,
+    CLASH_TRAY_EVENT_TOGGLE_CORE = 3,
+    CLASH_TRAY_EVENT_TOGGLE_SYSPROXY = 4,
+    CLASH_TRAY_EVENT_TOGGLE_TUN = 5,
+    CLASH_TRAY_EVENT_QUIT = 6
 } ClashTrayEvent;
 
 ClashTray* clash_tray_create(void* native_window, const char* tooltip);
 void clash_tray_destroy(ClashTray* tray);
+void clash_tray_set_window(ClashTray* tray, void* native_window);
+void clash_tray_set_status(ClashTray* tray, bool ui_visible, bool core_running,
+                           bool sysproxy_on, bool tun_on, int mixed_port);
 void clash_tray_hide_window(ClashTray* tray);
 void clash_tray_show_window(ClashTray* tray);
 ClashTrayEvent clash_tray_poll_event(ClashTray* tray);
+ClashTrayEvent clash_tray_wait_event(ClashTray* tray);
 bool clash_single_instance_acquire(const char* app_name);
 void clash_single_instance_release(void);
 

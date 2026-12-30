@@ -90,6 +90,7 @@ struct ClashEngine {
     ClashLogSub log_subs[CLASH_MAX_LOG_SUBS];
 
     /* UI wakeup callback */
+    ClashMutex wake_lock;
     ClashEventCallback wake_cb;
     void* wake_user;
 };

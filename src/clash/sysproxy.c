@@ -24,11 +24,16 @@
 
 #define WM_PULSE_TRAY (WM_USER + 0x151)
 #define IDM_TRAY_SHOW     1001
-#define IDM_TRAY_CORE     1002
-#define IDM_TRAY_SYSPROXY 1003
-#define IDM_TRAY_QUIT     1004
+#define IDM_TRAY_HIDE     1002
+#define IDM_TRAY_CORE     1003
+#define IDM_TRAY_SYSPROXY 1004
+#define IDM_TRAY_TUN      1005
+#define IDM_TRAY_QUIT     1006
+#define PULSE_ICON_RES_ID 1
 
 static HANDLE g_single_mutex = NULL;
+static UINT g_wm_taskbar_created = 0;
+static UINT g_wm_show_existing = 0;
 
 int clash_sysproxy_set(bool enable, const char* host, int port) {
     HKEY key = NULL;
@@ -171,39 +176,134 @@ uint64_t clash_get_process_memory_bytes(void) {
     return 0;
 }
 
+void clash_trim_process_memory(void) {
+    HANDLE hp = GetCurrentProcess();
+    HeapCompact(GetProcessHeap(), 0);
+    EmptyWorkingSet(hp);
+    SetProcessWorkingSetSize(hp, (SIZE_T)-1, (SIZE_T)-1);
+}
+
 /* --- Native Windows System Tray Icon & Context Menu --- */
 
 struct ClashTray {
     HWND app_hwnd;
     HWND msg_hwnd;
     NOTIFYICONDATAW nid;
+    HICON icon_small;
+    HICON icon_big;
+    bool owns_icon_small;
+    bool owns_icon_big;
     bool icon_added;
+    bool ui_visible;
+    bool core_running;
+    bool sysproxy_on;
+    bool tun_on;
+    int mixed_port;
     volatile LONG pending_event;
 };
 
 static ClashTray* g_tray_inst = NULL;
 
+static HICON load_pulse_icon(bool small_icon, bool* owns_out) {
+    if (owns_out) *owns_out = false;
+    HINSTANCE inst = GetModuleHandleW(NULL);
+    int cx = GetSystemMetrics(small_icon ? SM_CXSMICON : SM_CXICON);
+    int cy = GetSystemMetrics(small_icon ? SM_CYSMICON : SM_CYICON);
+    if (cx <= 0) cx = small_icon ? 16 : 32;
+    if (cy <= 0) cy = small_icon ? 16 : 32;
+
+    /* 1. Embedded ICO resource (ID 1 from assets/pulse_cui.rc) */
+    HICON icon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(PULSE_ICON_RES_ID),
+                                   IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR);
+    if (icon) {
+        if (owns_out) *owns_out = true;
+        return icon;
+    }
+
+    /* 2. Fallback: look for assets/tray.ico or tray.ico next to executable */
+    wchar_t exe_dir[MAX_PATH] = {0};
+    DWORD n = GetModuleFileNameW(NULL, exe_dir, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        wchar_t* slash = wcsrchr(exe_dir, L'\\');
+        if (slash) *(slash + 1) = L'\0';
+        wchar_t try_path[MAX_PATH + 32];
+        snwprintf(try_path, sizeof(try_path) / sizeof(try_path[0]), L"%sassets\\tray.ico", exe_dir);
+        icon = (HICON)LoadImageW(NULL, try_path, IMAGE_ICON, cx, cy, LR_LOADFROMFILE | LR_DEFAULTCOLOR);
+        if (icon) {
+            if (owns_out) *owns_out = true;
+            return icon;
+        }
+        snwprintf(try_path, sizeof(try_path) / sizeof(try_path[0]), L"%stray.ico", exe_dir);
+        icon = (HICON)LoadImageW(NULL, try_path, IMAGE_ICON, cx, cy, LR_LOADFROMFILE | LR_DEFAULTCOLOR);
+        if (icon) {
+            if (owns_out) *owns_out = true;
+            return icon;
+        }
+    }
+
+    /* 3. Last resort: standard application icon (never IDI_SHIELD) */
+    return (HICON)LoadImageW(NULL, MAKEINTRESOURCEW(32512), IMAGE_ICON, cx, cy, LR_SHARED);
+}
+
+static void tray_post_event(ClashTray* t, ClashTrayEvent ev) {
+    if (!t || ev == CLASH_TRAY_EVENT_NONE) return;
+    InterlockedExchange(&t->pending_event, (LONG)ev);
+    if (t->app_hwnd) {
+        PostMessageW(t->app_hwnd, WM_NULL, 0, 0);
+    } else if (t->msg_hwnd) {
+        PostMessageW(t->msg_hwnd, WM_NULL, 0, 0);
+    }
+}
+
 static LRESULT CALLBACK pulse_tray_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     ClashTray* t = g_tray_inst;
+    if (t && g_wm_taskbar_created && msg == g_wm_taskbar_created) {
+        /* Explorer restarted: re-register our tray icon automatically */
+        t->icon_added = Shell_NotifyIconW(NIM_ADD, &t->nid) != FALSE;
+        return 0;
+    }
+    if (t && g_wm_show_existing && msg == g_wm_show_existing) {
+        tray_post_event(t, CLASH_TRAY_EVENT_SHOW);
+        return 0;
+    }
     if (msg == WM_PULSE_TRAY && t) {
-        if (lp == WM_LBUTTONDBLCLK || lp == WM_LBUTTONUP) {
-            InterlockedExchange(&t->pending_event, (LONG)CLASH_TRAY_EVENT_SHOW);
-        } else if (lp == WM_RBUTTONUP) {
+        UINT ev_msg = LOWORD(lp);
+        if (ev_msg == WM_LBUTTONUP) {
+            tray_post_event(t, CLASH_TRAY_EVENT_SHOW);
+        } else if (ev_msg == WM_RBUTTONUP || ev_msg == WM_CONTEXTMENU) {
             POINT pt;
             GetCursorPos(&pt);
             HMENU menu = CreatePopupMenu();
-            AppendMenuW(menu, MF_STRING, IDM_TRAY_SHOW, L"显示 Pulse C 主窗口");
-            AppendMenuW(menu, MF_STRING, IDM_TRAY_CORE, L"启动 / 停止代理核心");
-            AppendMenuW(menu, MF_STRING, IDM_TRAY_SYSPROXY, L"切换系统代理");
+            if (t->ui_visible) {
+                AppendMenuW(menu, MF_STRING, IDM_TRAY_SHOW, L"置顶显示主窗口");
+                AppendMenuW(menu, MF_STRING, IDM_TRAY_HIDE, L"隐藏到托盘 (释放 UI 内存)");
+                SetMenuDefaultItem(menu, IDM_TRAY_SHOW, FALSE);
+            } else {
+                AppendMenuW(menu, MF_STRING, IDM_TRAY_SHOW, L"显示 Pulse C 主窗口");
+                SetMenuDefaultItem(menu, IDM_TRAY_SHOW, FALSE);
+            }
             AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-            AppendMenuW(menu, MF_STRING, IDM_TRAY_QUIT, L"完全退出");
+            AppendMenuW(menu, MF_STRING | (t->core_running ? MF_CHECKED : 0),
+                        IDM_TRAY_CORE, t->core_running ? L"代理核心 (运行中)" : L"启动代理核心");
+            AppendMenuW(menu, MF_STRING | (t->sysproxy_on ? MF_CHECKED : 0),
+                        IDM_TRAY_SYSPROXY, L"系统代理");
+            AppendMenuW(menu, MF_STRING | (t->tun_on ? MF_CHECKED : 0),
+                        IDM_TRAY_TUN, L"TUN 虚拟网卡");
+            AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+            AppendMenuW(menu, MF_STRING, IDM_TRAY_QUIT, L"完全退出 Pulse C");
+
             SetForegroundWindow(hwnd);
-            int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL);
+            int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                                     pt.x, pt.y, 0, hwnd, NULL);
+            PostMessageW(hwnd, WM_NULL, 0, 0);
             DestroyMenu(menu);
-            if (cmd == IDM_TRAY_SHOW) InterlockedExchange(&t->pending_event, (LONG)CLASH_TRAY_EVENT_SHOW);
-            else if (cmd == IDM_TRAY_CORE) InterlockedExchange(&t->pending_event, (LONG)CLASH_TRAY_EVENT_TOGGLE_CORE);
-            else if (cmd == IDM_TRAY_SYSPROXY) InterlockedExchange(&t->pending_event, (LONG)CLASH_TRAY_EVENT_TOGGLE_SYSPROXY);
-            else if (cmd == IDM_TRAY_QUIT) InterlockedExchange(&t->pending_event, (LONG)CLASH_TRAY_EVENT_QUIT);
+
+            if (cmd == IDM_TRAY_SHOW) tray_post_event(t, CLASH_TRAY_EVENT_SHOW);
+            else if (cmd == IDM_TRAY_HIDE) tray_post_event(t, CLASH_TRAY_EVENT_HIDE);
+            else if (cmd == IDM_TRAY_CORE) tray_post_event(t, CLASH_TRAY_EVENT_TOGGLE_CORE);
+            else if (cmd == IDM_TRAY_SYSPROXY) tray_post_event(t, CLASH_TRAY_EVENT_TOGGLE_SYSPROXY);
+            else if (cmd == IDM_TRAY_TUN) tray_post_event(t, CLASH_TRAY_EVENT_TOGGLE_TUN);
+            else if (cmd == IDM_TRAY_QUIT) tray_post_event(t, CLASH_TRAY_EVENT_QUIT);
         }
         return 0;
     }
@@ -213,21 +313,29 @@ static LRESULT CALLBACK pulse_tray_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARA
 ClashTray* clash_tray_create(void* native_window, const char* tooltip) {
     ClashTray* t = (ClashTray*)calloc(1, sizeof(ClashTray));
     if (!t) return NULL;
-    t->app_hwnd = (HWND)native_window;
+    t->ui_visible = (native_window != NULL);
 
+    if (!g_wm_taskbar_created) g_wm_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
+    if (!g_wm_show_existing) g_wm_show_existing = RegisterWindowMessageW(L"PulseC_ShowExistingWindow");
+
+    HINSTANCE inst = GetModuleHandleW(NULL);
     WNDCLASSW wc;
     memset(&wc, 0, sizeof(wc));
     wc.lpfnWndProc = pulse_tray_wndproc;
-    wc.hInstance = GetModuleHandleW(NULL);
+    wc.hInstance = inst;
     wc.lpszClassName = L"PulseCTrayHostClass";
     RegisterClassW(&wc);
 
-    t->msg_hwnd = CreateWindowExW(0, L"PulseCTrayHostClass", L"PulseCTray", 0,
-                                  0, 0, 0, 0, HWND_MESSAGE, NULL, wc.hInstance, NULL);
+    /* Use a hidden top-level tool window (not HWND_MESSAGE) so broadcast TaskbarCreated arrives */
+    t->msg_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, L"PulseCTrayHostClass", L"PulseCTray", WS_POPUP,
+                                  0, 0, 0, 0, NULL, NULL, inst, NULL);
     if (!t->msg_hwnd) {
         free(t);
         return NULL;
     }
+
+    t->icon_small = load_pulse_icon(true, &t->owns_icon_small);
+    t->icon_big = load_pulse_icon(false, &t->owns_icon_big);
 
     g_tray_inst = t;
     memset(&t->nid, 0, sizeof(t->nid));
@@ -236,14 +344,60 @@ ClashTray* clash_tray_create(void* native_window, const char* tooltip) {
     t->nid.uID = 1;
     t->nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     t->nid.uCallbackMessage = WM_PULSE_TRAY;
-    t->nid.hIcon = LoadIconW(NULL, MAKEINTRESOURCEW(32518)); /* IDI_SHIELD */
+    t->nid.hIcon = t->icon_small ? t->icon_small : t->icon_big;
     if (tooltip && tooltip[0]) {
         MultiByteToWideChar(CP_UTF8, 0, tooltip, -1, t->nid.szTip, 127);
     } else {
         wcsncpy(t->nid.szTip, L"Pulse C - Pure C Clash", 127);
     }
     t->icon_added = Shell_NotifyIconW(NIM_ADD, &t->nid) != FALSE;
+
+    if (native_window) {
+        clash_tray_set_window(t, native_window);
+    }
     return t;
+}
+
+void clash_tray_set_window(ClashTray* tray, void* native_window) {
+    if (!tray) return;
+    tray->app_hwnd = (HWND)native_window;
+    tray->ui_visible = (native_window != NULL);
+    if (tray->app_hwnd) {
+        if (tray->icon_small) {
+            SendMessageW(tray->app_hwnd, WM_SETICON, ICON_SMALL, (LPARAM)tray->icon_small);
+        }
+        if (tray->icon_big) {
+            SendMessageW(tray->app_hwnd, WM_SETICON, ICON_BIG, (LPARAM)tray->icon_big);
+        }
+    }
+}
+
+void clash_tray_set_status(ClashTray* tray, bool ui_visible, bool core_running,
+                           bool sysproxy_on, bool tun_on, int mixed_port) {
+    if (!tray) return;
+    tray->ui_visible = ui_visible;
+    tray->core_running = core_running;
+    tray->sysproxy_on = sysproxy_on;
+    tray->tun_on = tun_on;
+    tray->mixed_port = mixed_port;
+
+    char tip[256];
+    if (core_running) {
+        snprintf(tip, sizeof(tip), "Pulse C | 运行中 :%d%s%s%s",
+                 mixed_port > 0 ? mixed_port : 7890,
+                 sysproxy_on ? " | 系统代理" : "",
+                 tun_on ? " | TUN" : "",
+                 ui_visible ? "" : " | 后台低内存");
+    } else {
+        snprintf(tip, sizeof(tip), "Pulse C | 核心已停止%s",
+                 ui_visible ? "" : " | 后台低内存");
+    }
+    memset(tray->nid.szTip, 0, sizeof(tray->nid.szTip));
+    MultiByteToWideChar(CP_UTF8, 0, tip, -1, tray->nid.szTip, 127);
+    if (tray->icon_added) {
+        tray->nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        Shell_NotifyIconW(NIM_MODIFY, &tray->nid);
+    }
 }
 
 void clash_tray_destroy(ClashTray* tray) {
@@ -256,6 +410,14 @@ void clash_tray_destroy(ClashTray* tray) {
         DestroyWindow(tray->msg_hwnd);
         tray->msg_hwnd = NULL;
     }
+    if (tray->owns_icon_small && tray->icon_small) {
+        DestroyIcon(tray->icon_small);
+        tray->icon_small = NULL;
+    }
+    if (tray->owns_icon_big && tray->icon_big) {
+        DestroyIcon(tray->icon_big);
+        tray->icon_big = NULL;
+    }
     if (g_tray_inst == tray) g_tray_inst = NULL;
     free(tray);
 }
@@ -263,14 +425,19 @@ void clash_tray_destroy(ClashTray* tray) {
 void clash_tray_hide_window(ClashTray* tray) {
     if (tray && tray->app_hwnd) {
         ShowWindow(tray->app_hwnd, SW_HIDE);
+        tray->ui_visible = false;
     }
 }
 
 void clash_tray_show_window(ClashTray* tray) {
     if (tray && tray->app_hwnd) {
-        ShowWindow(tray->app_hwnd, SW_SHOW);
-        ShowWindow(tray->app_hwnd, SW_RESTORE);
+        if (IsIconic(tray->app_hwnd)) {
+            ShowWindow(tray->app_hwnd, SW_RESTORE);
+        } else {
+            ShowWindow(tray->app_hwnd, SW_SHOW);
+        }
         SetForegroundWindow(tray->app_hwnd);
+        tray->ui_visible = true;
     }
 }
 
@@ -285,6 +452,20 @@ ClashTrayEvent clash_tray_poll_event(ClashTray* tray) {
     return (ClashTrayEvent)ev;
 }
 
+ClashTrayEvent clash_tray_wait_event(ClashTray* tray) {
+    if (!tray) return CLASH_TRAY_EVENT_QUIT;
+    LONG ev = InterlockedExchange(&tray->pending_event, 0);
+    if (ev != 0) return (ClashTrayEvent)ev;
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+        ev = InterlockedExchange(&tray->pending_event, 0);
+        if (ev != 0) return (ClashTrayEvent)ev;
+    }
+    return CLASH_TRAY_EVENT_QUIT;
+}
+
 bool clash_single_instance_acquire(const char* app_name) {
     char mname[128];
     snprintf(mname, sizeof(mname), "Local\\%s_SingleInstance", (app_name && app_name[0]) ? app_name : "PulseC");
@@ -293,6 +474,11 @@ bool clash_single_instance_acquire(const char* app_name) {
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         CloseHandle(g_single_mutex);
         g_single_mutex = NULL;
+        UINT wm_show = RegisterWindowMessageW(L"PulseC_ShowExistingWindow");
+        HWND existing = FindWindowW(L"PulseCTrayHostClass", NULL);
+        if (existing && wm_show) {
+            PostMessageW(existing, wm_show, 0, 0);
+        }
         return false;
     }
     return true;
@@ -307,6 +493,9 @@ void clash_single_instance_release(void) {
 
 #else /* POSIX (macOS / Linux) */
 
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <sys/resource.h>
 #include <unistd.h>
 
@@ -378,12 +567,24 @@ uint64_t clash_get_process_memory_bytes(void) {
     return 0;
 }
 
+void clash_trim_process_memory(void) {
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
+}
+
 struct ClashTray { int dummy; };
 ClashTray* clash_tray_create(void* native_window, const char* tooltip) { (void)native_window; (void)tooltip; return NULL; }
 void clash_tray_destroy(ClashTray* tray) { free(tray); }
+void clash_tray_set_window(ClashTray* tray, void* native_window) { (void)tray; (void)native_window; }
+void clash_tray_set_status(ClashTray* tray, bool ui_visible, bool core_running,
+                           bool sysproxy_on, bool tun_on, int mixed_port) {
+    (void)tray; (void)ui_visible; (void)core_running; (void)sysproxy_on; (void)tun_on; (void)mixed_port;
+}
 void clash_tray_hide_window(ClashTray* tray) { (void)tray; }
 void clash_tray_show_window(ClashTray* tray) { (void)tray; }
 ClashTrayEvent clash_tray_poll_event(ClashTray* tray) { (void)tray; return CLASH_TRAY_EVENT_NONE; }
+ClashTrayEvent clash_tray_wait_event(ClashTray* tray) { (void)tray; return CLASH_TRAY_EVENT_QUIT; }
 bool clash_single_instance_acquire(const char* app_name) { (void)app_name; return true; }
 void clash_single_instance_release(void) {}
 

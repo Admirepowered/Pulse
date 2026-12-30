@@ -245,9 +245,12 @@ void clash_runtime_add_traffic(uint64_t up_delta, uint64_t down_delta) {
 /* --- Wake UI helper --- */
 
 static void notify_ui(ClashEngine* engine) {
-    if (engine && engine->wake_cb) {
+    if (!engine) return;
+    clash_mutex_lock(&engine->wake_lock);
+    if (engine->wake_cb) {
         engine->wake_cb(engine->wake_user);
     }
+    clash_mutex_unlock(&engine->wake_lock);
 }
 
 /* --- Logging --- */
@@ -1054,6 +1057,7 @@ ClashEngine* clash_engine_create(void) {
     clash_mutex_init(&engine->lock);
     clash_mutex_init(&engine->log_lock);
     clash_mutex_init(&engine->dns_lock);
+    clash_mutex_init(&engine->wake_lock);
     engine->config = clash_config_create();
     clash_tun_config_defaults(&engine->tun_config);
     engine->controller_enabled = false; /* Embedded in-process core: no controller port needed by default! */
@@ -1067,6 +1071,7 @@ void clash_engine_destroy(ClashEngine* engine) {
     clash_engine_stop(engine);
     if (g_active_engine == engine) g_active_engine = NULL;
     clash_config_destroy(engine->config);
+    clash_mutex_destroy(&engine->wake_lock);
     clash_mutex_destroy(&engine->dns_lock);
     clash_mutex_destroy(&engine->log_lock);
     clash_mutex_destroy(&engine->lock);
@@ -1082,10 +1087,10 @@ void clash_engine_set_data_dir(ClashEngine* engine, const char* data_dir) {
 
 void clash_engine_set_wake_callback(ClashEngine* engine, ClashEventCallback cb, void* user_data) {
     if (!engine) return;
-    clash_mutex_lock(&engine->lock);
+    clash_mutex_lock(&engine->wake_lock);
     engine->wake_cb = cb;
     engine->wake_user = user_data;
-    clash_mutex_unlock(&engine->lock);
+    clash_mutex_unlock(&engine->wake_lock);
 }
 
 static void preserve_selected_groups(ClashConfig* next_cfg, const ClashConfig* prev_cfg) {

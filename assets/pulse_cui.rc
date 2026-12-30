@@ -1,0 +1,4 @@
+/* Windows application & system tray icon resource for Pulse C.
+ * Resource ID 1 is used by Windows Explorer, CUI's WNDCLASSEXW, and ClashTray.
+ */
+1 ICON "tray.ico"

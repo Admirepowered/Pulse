@@ -29,6 +29,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	clashConfig "github.com/Dreamacro/clash/config"
+	clashConstant "github.com/Dreamacro/clash/constant"
 	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 	"gopkg.in/yaml.v3"
 )
@@ -83,6 +85,7 @@ type App struct {
 	lastShowSignalTime   time.Time
 	connectionSamples    map[string]connectionSample
 	closedConnections    []ConnectionRow
+	lastWorkingProfileID string
 }
 
 type connectionSample struct {
@@ -1309,6 +1312,9 @@ func (a *App) UpdateProfileWithProxy(profileID string, useProxy bool) (Profile, 
 func (a *App) updateProfile(profileID string, useProxy *bool) (Profile, error) {
 	a.mu.Lock()
 	profile, ok := a.profileByIDLocked(profileID)
+	settings := a.store.Settings
+	running := a.coreRunningLocked()
+	isActive := a.store.ActiveProfileID == profileID
 	a.mu.Unlock()
 	if !ok {
 		return Profile{}, errors.New("profile not found")
@@ -1320,8 +1326,31 @@ func (a *App) updateProfile(profileID string, useProxy *bool) (Profile, error) {
 	if err != nil {
 		return Profile{}, err
 	}
+	candidateRuntime, err := a.buildRuntimeConfigBytesFromContent(profile, body, settings)
+	if err != nil {
+		a.appendLog("warn", fmt.Sprintf("subscription %s update rejected (YAML error), keeping previous version: %v", profile.Name, err))
+		return Profile{}, fmt.Errorf("订阅内容格式无效，已保留旧订阅: %w", err)
+	}
+	if err := a.validateRuntimeConfigBytes(candidateRuntime, settings); err != nil {
+		a.appendLog("warn", fmt.Sprintf("subscription %s update rejected (no usable nodes), keeping previous version: %v", profile.Name, err))
+		return Profile{}, fmt.Errorf("订阅无可加载节点，已保留旧订阅: %w", err)
+	}
+	prevProfileBytes, hadPrevProfile := readFileBytesIfExists(profile.Path)
+	prevRuntimeBytes, hadPrevRuntime := readFileBytesIfExists(filepath.Join(a.dataDir, "pulse-runtime.yaml"))
 	if err := os.WriteFile(profile.Path, body, 0o644); err != nil {
 		return Profile{}, err
+	}
+	if running && isActive {
+		if reloadErr := a.reloadActiveRuntimeConfig(); reloadErr != nil {
+			if hadPrevProfile {
+				_ = os.WriteFile(profile.Path, prevProfileBytes, 0o644)
+			}
+			if hadPrevRuntime {
+				_ = os.WriteFile(filepath.Join(a.dataDir, "pulse-runtime.yaml"), prevRuntimeBytes, 0o644)
+			}
+			a.appendLog("warn", fmt.Sprintf("subscription %s reload failed, restored previous version: %v", profile.Name, reloadErr))
+			return Profile{}, fmt.Errorf("更新后重载失败，已回退旧订阅: %w", reloadErr)
+		}
 	}
 	if isGeneratedProfileName(profile.Name, profile.ID) {
 		profile.Name = inferProfileName("", profile.Source, headers, body)
@@ -1390,28 +1419,93 @@ func (a *App) RenameProfile(profileID string, name string) error {
 
 func (a *App) SetActiveProfile(profileID string) error {
 	a.mu.Lock()
-	if _, ok := a.profileByIDLocked(profileID); !ok {
+	targetProfile, ok := a.profileByIDLocked(profileID)
+	if !ok {
 		a.mu.Unlock()
 		return errors.New("profile not found")
 	}
+	previousProfileID := a.store.ActiveProfileID
+	previousProfile, hasPrev := a.profileByIDLocked(previousProfileID)
+	settings := a.store.Settings
 	running := a.coreRunningLocked()
+	a.mu.Unlock()
+
+	// Validate candidate profile BEFORE mutating active profile or pulse-runtime.yaml
+	// so unsupported/broken profiles never kill the running core.
+	candidateBytes, err := a.buildRuntimeConfigBytes(targetProfile, settings)
+	if err != nil {
+		if hasPrev && previousProfileID != profileID {
+			a.appendLog("error", fmt.Sprintf("切换订阅「%s」失败（%v），已保留原订阅「%s」", targetProfile.Name, err, previousProfile.Name))
+			return fmt.Errorf("订阅 %s 解析失败，已保留原订阅 %s: %w", targetProfile.Name, previousProfile.Name, err)
+		}
+		a.appendLog("error", fmt.Sprintf("切换订阅「%s」失败: %v", targetProfile.Name, err))
+		return err
+	}
+	if err := a.validateRuntimeConfigBytes(candidateBytes, settings); err != nil {
+		if hasPrev && previousProfileID != profileID {
+			a.appendLog("error", fmt.Sprintf("订阅「%s」无法加载（%v），已保留原订阅「%s」", targetProfile.Name, err, previousProfile.Name))
+			return fmt.Errorf("订阅 %s 无法加载，已保留原订阅 %s: %w", targetProfile.Name, previousProfile.Name, err)
+		}
+		a.appendLog("error", fmt.Sprintf("订阅「%s」无法加载: %v", targetProfile.Name, err))
+		return err
+	}
+
+	runtimePath := filepath.Join(a.dataDir, "pulse-runtime.yaml")
+	prevRuntimeBytes, hadPrevRuntime := readFileBytesIfExists(runtimePath)
+
+	a.mu.Lock()
 	a.store.ActiveProfileID = profileID
-	err := a.saveStoreLocked()
+	err = a.saveStoreLocked()
 	a.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	a.emitStateChanged()
+
+	rollbackToPrevious := func(reason error) error {
+		if hasPrev && previousProfileID != "" && previousProfileID != profileID {
+			a.mu.Lock()
+			a.store.ActiveProfileID = previousProfileID
+			_ = a.saveStoreLocked()
+			a.mu.Unlock()
+			if hadPrevRuntime {
+				_ = os.WriteFile(runtimePath, prevRuntimeBytes, 0o644)
+			}
+			a.appendLog("warn", fmt.Sprintf("加载订阅「%s」失败（%v），已自动回退到原订阅「%s」", targetProfile.Name, reason, previousProfile.Name))
+			go a.updateTrayMenuState()
+			a.emitStateChanged()
+			return fmt.Errorf("订阅 %s 加载失败，已回退到原订阅 %s: %w", targetProfile.Name, previousProfile.Name, reason)
+		}
+		if hadPrevRuntime {
+			_ = os.WriteFile(runtimePath, prevRuntimeBytes, 0o644)
+		}
+		go a.updateTrayMenuState()
+		a.emitStateChanged()
+		return reason
+	}
+
 	if running {
-		if err := a.reloadActiveRuntimeConfig(); err != nil {
-			a.appendLog("warn", "reload profile config failed, restarting core: "+err.Error())
+		if reloadErr := a.reloadActiveRuntimeConfig(); reloadErr != nil {
+			// If the core is still alive and simply rejected the new config, NEVER kill it —
+			// immediately roll back to the previous working profile.
+			if a.isEmbeddedCoreRunning() || coreAPIIsReachable(settings.ApiBase, settings.Secret) {
+				return rollbackToPrevious(reloadErr)
+			}
+			a.appendLog("warn", "reload profile config failed and core unreachable, restarting core: "+reloadErr.Error())
 			if restartErr := a.RestartCore(); restartErr != nil {
-				return restartErr
+				rbErr := rollbackToPrevious(restartErr)
+				if hasPrev && previousProfileID != "" && previousProfileID != profileID {
+					_ = a.StartCore()
+				}
+				return rbErr
 			}
 		} else {
 			a.appendLog("info", "profile config reloaded without core restart")
 		}
 	}
+
+	a.mu.Lock()
+	a.lastWorkingProfileID = profileID
+	a.mu.Unlock()
 	go a.updateTrayMenuState()
 	a.emitStateChanged()
 	return nil
@@ -1458,6 +1552,9 @@ func (a *App) ReadProfileContent(profileID string) (string, error) {
 func (a *App) SaveProfileContent(profileID string, content string) error {
 	a.mu.Lock()
 	profile, ok := a.profileByIDLocked(profileID)
+	settings := a.store.Settings
+	running := a.coreRunningLocked()
+	isActive := a.store.ActiveProfileID == profileID
 	a.mu.Unlock()
 	if !ok {
 		return errors.New("profile not found")
@@ -1465,8 +1562,28 @@ func (a *App) SaveProfileContent(profileID string, content string) error {
 	if strings.TrimSpace(content) == "" {
 		return errors.New("profile content is empty")
 	}
+	candidateRuntime, err := a.buildRuntimeConfigBytesFromContent(profile, []byte(content), settings)
+	if err != nil {
+		return fmt.Errorf("配置 YAML 格式错误: %w", err)
+	}
+	if err := a.validateRuntimeConfigBytes(candidateRuntime, settings); err != nil {
+		return fmt.Errorf("配置校验失败，未保存: %w", err)
+	}
+	prevProfileBytes, hadPrevProfile := readFileBytesIfExists(profile.Path)
+	prevRuntimeBytes, hadPrevRuntime := readFileBytesIfExists(filepath.Join(a.dataDir, "pulse-runtime.yaml"))
 	if err := os.WriteFile(profile.Path, []byte(content), 0o644); err != nil {
 		return err
+	}
+	if running && isActive {
+		if reloadErr := a.reloadActiveRuntimeConfig(); reloadErr != nil {
+			if hadPrevProfile {
+				_ = os.WriteFile(profile.Path, prevProfileBytes, 0o644)
+			}
+			if hadPrevRuntime {
+				_ = os.WriteFile(filepath.Join(a.dataDir, "pulse-runtime.yaml"), prevRuntimeBytes, 0o644)
+			}
+			return fmt.Errorf("配置重载失败，已回退原内容: %w", reloadErr)
+		}
 	}
 	a.mu.Lock()
 	for i := range a.store.Profiles {
@@ -1475,7 +1592,7 @@ func (a *App) SaveProfileContent(profileID string, content string) error {
 			break
 		}
 	}
-	err := a.saveStoreLocked()
+	err = a.saveStoreLocked()
 	a.mu.Unlock()
 	return err
 }
@@ -1648,10 +1765,11 @@ func (a *App) StartCore() error {
 	if err := a.EnsureGeodata(); err != nil {
 		return err
 	}
-	runtimeConfig, err := a.buildRuntimeConfig(profile, settings)
+	selectedProfile, runtimeConfig, err := a.resolveStartableRuntimeConfig(profile, settings)
 	if err != nil {
 		return err
 	}
+	profile = selectedProfile
 	switch {
 	case useService:
 		if err := startServiceCore(a.dataDir, settings, runtimeConfig); err != nil {
@@ -1736,6 +1854,9 @@ func (a *App) StartCore() error {
 		}
 		a.appendLog("info", "enabling system proxy after state: "+systemProxyState())
 	}
+	a.mu.Lock()
+	a.lastWorkingProfileID = profile.ID
+	a.mu.Unlock()
 	a.appendLog("info", "mihomo started with profile: "+profile.Name)
 	a.updateTrayMenuState()
 	return nil
@@ -4152,24 +4273,116 @@ func yamlScalar(value any) *yaml.Node {
 	return node
 }
 
-func (a *App) buildRuntimeConfig(profile Profile, settings Settings) (string, error) {
-	content, err := os.ReadFile(profile.Path)
-	if err != nil {
-		return "", err
+func readFileBytesIfExists(path string) ([]byte, bool) {
+	if path == "" {
+		return nil, false
 	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, false
+	}
+	return data, true
+}
+
+func (a *App) buildRuntimeConfigBytesFromContent(profile Profile, content []byte, settings Settings) ([]byte, error) {
 	controller := "127.0.0.1:9090"
 	if parsed, err := url.Parse(settings.ApiBase); err == nil && parsed.Host != "" {
 		controller = parsed.Host
 	}
 	customRules, err := a.readProfileCustomRules(profile)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	customNodes, err := a.readCustomNodes(profile.ID)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	merged, err := mergeRuntimeConfig(content, settings, controller, customRules, customNodes)
+	return mergeRuntimeConfig(content, settings, controller, customRules, customNodes)
+}
+
+func (a *App) buildRuntimeConfigBytes(profile Profile, settings Settings) ([]byte, error) {
+	content, err := os.ReadFile(profile.Path)
+	if err != nil {
+		return nil, err
+	}
+	return a.buildRuntimeConfigBytesFromContent(profile, content, settings)
+}
+
+func (a *App) validateRuntimeConfigBytes(runtimeBytes []byte, settings Settings) error {
+	if settings.CoreMode == "custom" {
+		return nil
+	}
+	if a.dataDir != "" {
+		clashConstant.SetHomeDir(a.dataDir)
+	}
+	cfg, err := clashConfig.Parse(runtimeBytes)
+	if err != nil {
+		return err
+	}
+	cfg.Close()
+	return nil
+}
+
+func (a *App) resolveStartableRuntimeConfig(active Profile, settings Settings) (Profile, string, error) {
+	runtimePath := filepath.Join(a.dataDir, "pulse-runtime.yaml")
+	candidateBytes, err := a.buildRuntimeConfigBytes(active, settings)
+	if err == nil {
+		err = a.validateRuntimeConfigBytes(candidateBytes, settings)
+	}
+	if err == nil {
+		if writeErr := os.WriteFile(runtimePath, candidateBytes, 0o644); writeErr != nil {
+			return active, "", writeErr
+		}
+		return active, runtimePath, nil
+	}
+
+	firstErr := err
+	a.mu.Lock()
+	fallbackID := a.lastWorkingProfileID
+	profiles := append([]Profile(nil), a.store.Profiles...)
+	a.mu.Unlock()
+
+	ordered := make([]Profile, 0, len(profiles))
+	if fallbackID != "" && fallbackID != active.ID {
+		for _, p := range profiles {
+			if p.ID == fallbackID {
+				ordered = append(ordered, p)
+				break
+			}
+		}
+	}
+	for _, p := range profiles {
+		if p.ID == active.ID || p.ID == fallbackID {
+			continue
+		}
+		ordered = append(ordered, p)
+	}
+
+	for _, fb := range ordered {
+		fbBytes, fbErr := a.buildRuntimeConfigBytes(fb, settings)
+		if fbErr != nil {
+			continue
+		}
+		if fbErr = a.validateRuntimeConfigBytes(fbBytes, settings); fbErr != nil {
+			continue
+		}
+		if writeErr := os.WriteFile(runtimePath, fbBytes, 0o644); writeErr != nil {
+			return active, "", writeErr
+		}
+		a.mu.Lock()
+		a.store.ActiveProfileID = fb.ID
+		_ = a.saveStoreLocked()
+		a.mu.Unlock()
+		a.appendLog("warn", fmt.Sprintf("当前订阅「%s」无法加载（%v），已自动回退到可用订阅「%s」", active.Name, firstErr, fb.Name))
+		a.emitStateChanged()
+		return fb, runtimePath, nil
+	}
+
+	return active, "", firstErr
+}
+
+func (a *App) buildRuntimeConfig(profile Profile, settings Settings) (string, error) {
+	merged, err := a.buildRuntimeConfigBytes(profile, settings)
 	if err != nil {
 		return "", err
 	}

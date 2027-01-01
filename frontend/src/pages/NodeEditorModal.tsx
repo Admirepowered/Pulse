@@ -161,12 +161,12 @@ export function NodeEditorModal({t, onSave, onClose}: {
                         </select>
                     </Field>
                     <Field label={t('name')}>
-                        <input type="text" value={node.name} onChange={(e) => set('name', e.target.value)} placeholder={autoName(node.type, node.server, node.port)}/>
+                        <input type="text" autoComplete="off" value={node.name} onChange={(e) => set('name', e.target.value)} placeholder={autoName(node.type, node.server, node.port)}/>
                     </Field>
-                    {visible('server') && <Field label={t('server')}><input type="text" value={node.server} onChange={(e) => set('server', e.target.value)}/></Field>}
-                    {visible('port') && <Field label={t('port')}><input type="number" value={node.port || ''} onChange={(e) => set('port', Number(e.target.value))}/></Field>}
-                    {visible('username') && <Field label={t('username')}><input type="text" value={node.username || ''} onChange={(e) => set('username', e.target.value)}/></Field>}
-                    {visible('password') && <Field label={t('password')}><input type="text" value={node.password || ''} onChange={(e) => set('password', e.target.value)}/></Field>}
+                    {visible('server') && <Field label={t('server')}><input type="text" autoComplete="off" value={node.server} onChange={(e) => set('server', e.target.value)} placeholder="1.2.3.4 / example.com"/></Field>}
+                    {visible('port') && <Field label={t('port')}><input type="number" autoComplete="off" value={node.port || ''} onChange={(e) => set('port', Number(e.target.value))}/></Field>}
+                    {visible('username') && <Field label={t('username')}><input type="text" autoComplete="off" value={node.username || ''} onChange={(e) => set('username', e.target.value)}/></Field>}
+                    {visible('password') && <Field label={t('password')}><input type="text" autoComplete="off" value={node.password || ''} onChange={(e) => set('password', e.target.value)}/></Field>}
                     {visible('cipher') && (
                         <Field label={t('cipher')}>
                             <select className="selectControl wideSelect" value={node.cipher || defaultCipherFor(node.type)} onChange={(e) => set('cipher', e.target.value)}>
@@ -196,7 +196,7 @@ export function NodeEditorModal({t, onSave, onClose}: {
                             <i/>
                         </label>
                     )}
-                    {visible('sni') && <Field label={t('sni')}><input type="text" value={node.sni || ''} onChange={(e) => set('sni', e.target.value)}/></Field>}
+                    {visible('sni') && <Field label={t('sni')}><input type="text" autoComplete="off" value={node.sni || ''} onChange={(e) => set('sni', e.target.value)}/></Field>}
                     {visible('skipVerify') && (
                         <label className="toggle">
                             <span>{t('skipVerify')}</span>

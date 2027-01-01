@@ -4315,12 +4315,7 @@ func (a *App) validateRuntimeConfigBytes(runtimeBytes []byte, settings Settings)
 	if a.dataDir != "" {
 		clashConstant.SetHomeDir(a.dataDir)
 	}
-	cfg, err := clashConfig.Parse(runtimeBytes)
-	if err != nil {
-		return err
-	}
-	cfg.Close()
-	return nil
+	return clashConfig.Validate(runtimeBytes)
 }
 
 func (a *App) resolveStartableRuntimeConfig(active Profile, settings Settings) (Profile, string, error) {

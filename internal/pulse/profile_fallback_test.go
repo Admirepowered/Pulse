@@ -206,3 +206,45 @@ func TestResolveStartableRuntimeConfigFallsBackToWorkingProfile(t *testing.T) {
 		t.Fatalf("expected runtime config written to %s: %v", runtimePath, err)
 	}
 }
+
+func TestCustomTrojanNodeAndRelayChainValidate(t *testing.T) {
+	app, ids := newTestAppWithProfiles(t, map[string]string{
+		"base": validProfileYAML,
+	}, "base")
+
+	err := app.AddProxyNode(ids["base"], ProxyNodeConfig{
+		Name:       "admire",
+		Type:       "trojan",
+		Server:     "134.175.90.14",
+		Port:       4443,
+		Password:   "admire",
+		SNI:        "134.175.90.14",
+		SkipVerify: true,
+		UDP:        true,
+	})
+	if err != nil {
+		t.Fatalf("AddProxyNode admire: %v", err)
+	}
+
+	err = app.AddRelayGroup(ids["base"], RelayChainConfig{
+		Name:         "to-admire",
+		Node1:        "good-socks",
+		Node2:        "admire",
+		TargetGroups: []string{"Proxy"},
+	})
+	if err != nil {
+		t.Fatalf("AddRelayGroup: %v", err)
+	}
+
+	profile, _ := app.profileByIDLocked(ids["base"])
+	runtimeBytes, err := app.buildRuntimeConfigBytes(profile, app.store.Settings)
+	if err != nil {
+		t.Fatalf("buildRuntimeConfigBytes: %v", err)
+	}
+	if !strings.Contains(string(runtimeBytes), "dialer-proxy: good-socks") {
+		t.Fatalf("expected dialer-proxy: good-socks in merged runtime YAML")
+	}
+	if err := app.validateRuntimeConfigBytes(runtimeBytes, app.store.Settings); err != nil {
+		t.Fatalf("validateRuntimeConfigBytes with trojan + relay chain failed: %v", err)
+	}
+}
